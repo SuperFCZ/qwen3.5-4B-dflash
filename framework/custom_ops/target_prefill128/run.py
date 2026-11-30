@@ -140,7 +140,9 @@ def run(out, args, result):
         *sorted((cpp / "src").glob("*.cpp")),
     ]
     exe = stage(
-        "runner", [c.identity(p) for p in code], lambda d: runner(d, history, cann, active, rebuild=True)
+        "runner",
+        [original["runner"], [c.identity(p) for p in code]],
+        lambda d: runner(d, original, cann, active, rebuild=True),
     )
     result["runner"] = exe["file"]
     caps = {}

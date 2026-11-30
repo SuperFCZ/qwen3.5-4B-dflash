@@ -1,8 +1,10 @@
 import copy
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +15,144 @@ from pair_graph import protobuf_classes, tensor_node
 from pair_kernel import custom_nodes
 from measure128 import extend_plan, residents
 from experiment128 import reference_writes
+
+
+def test_resume_checked_model_through_runner_and_both_cohorts(tmp_path, monkeypatch):
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "run.py"
+    spec = importlib.util.spec_from_file_location("prefill128_driver", path)
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+
+    def file(path, content=""):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        return c.identity(path)
+
+    base, failed, out = [tmp_path / n for n in ("target-gate-up-e2e-base", "target-prefill128-failed", "out")]
+    for folder in (base, failed, out):
+        folder.mkdir()
+    desc = file(base / "cann-ge.desc")
+    file(out / "cann-ge.desc")
+    old_plan = file(base / "plan", "M64")
+    new_plan = file(failed / "plan", "M128")
+    old_exe = file(base / "runner", "old")
+    new_exe = file(out / "new-runner", "new")
+    old_index = file(base / "index")
+    atc = file(tmp_path / "atc")
+    Path(atc["path"]).chmod(0o755)
+    monkeypatch.setenv("CANN_ROOT", str(tmp_path))
+    binding = dict(script=file(tmp_path / "dynamic/bin/set_env.bash"), order=[str(tmp_path / "dynamic")])
+    root = file(tmp_path / "head/result.json", "{}")
+    conv = file(tmp_path / "conv/result.json", json.dumps({"baseline": root}))
+    original = dict(
+        status="MEASURED_AND_PROFILED",
+        same_workload=True,
+        token_matches=60,
+        round_matches=60,
+        capture=old_index,
+        models={"body": old_exe},
+        baseline=conv,
+        plan=old_plan,
+        runner=old_exe,
+        groups={},
+        workspace={"shared_bytes": 20},
+        variants={"verify": "pack128-prefetch"},
+    )
+    c.write(base / "result.json", original)
+    cmdfile = base / "command.json"
+    c.write(
+        cmdfile,
+        [
+            old_exe["path"],
+            "--model",
+            old_plan["path"],
+            "--model-sha256",
+            old_plan["sha256"],
+            "--prompt-batch-sha256",
+            "batch",
+            "--max-draft-tokens",
+            "15",
+        ],
+    )
+    old = dict(om=old_exe, abi={})
+    snap = file(failed / "p0-r128/wide/case/execution.json", "{}")
+    saved = {
+        "air": {"air": desc},
+        "panel-package": {"root": str(tmp_path), "binaries": []},
+        "atc": old,
+        "plan": new_plan,
+        "blocks": [{"matched": True, "capture": snap}],
+    }
+    prior = {
+        "generation": dict(index=old_index, command=c.identity(cmdfile)),
+        "air-body": dict(air=desc, abi={}, payloads=[]),
+        "atc-body": old,
+        "runners": dict(ac_om_runner=old_exe),
+        "panels-verify": {str(i): {} for i in range(32)},
+    }
+
+    class Stages:
+        def __init__(self, current, prior):
+            pass
+
+        def completed(self, name):
+            return dict(result=prior[name], contract=dict(inputs=[desc, [], [], binding, str(tmp_path), atc]))
+
+        def run(self, name, key, action):
+            if name in saved:
+                return saved[name]
+            d = out / name
+            d.mkdir()
+            return action(d)
+
+    monkeypatch.setattr(driver, "Stages", Stages)
+    history = dict(
+        prompts=[dict(group="short", id="s", tokens=[1]), dict(group="long", id="l", tokens=[1] * 200)],
+        batch={"sha256": "batch"},
+    )
+    monkeypatch.setattr(driver, "archive_inputs", lambda *args: history)
+    monkeypatch.setattr(
+        driver,
+        "add_provider",
+        lambda *args: (dict(PATH=str(tmp_path), ASCEND_CUSTOM_OPP_PATH="/native"), binding),
+    )
+    monkeypatch.setattr(driver, "audit", lambda *args: {})
+
+    def build(d, source, cann, env, *, rebuild):
+        assert rebuild and c.verify(source["runner"]) == Path(old_exe["path"])
+        return {"file": new_exe}
+
+    monkeypatch.setattr(driver, "runner", build)
+    monkeypatch.setattr(
+        driver,
+        "batch",
+        lambda out, h, g: dict(prompts=[p for p in h["prompts"] if p["group"] == g], batch={"sha256": g}),
+    )
+    measured = []
+
+    def launch(d, sub, plan, exe, env, reference_command):
+        assert plan == new_plan and exe["file"] == new_exe and reference_command[-1] == "15"
+        assert new_plan["sha256"] in reference_command and sub["batch"]["sha256"] in reference_command
+        measured.append(sub["prompts"][0]["id"])
+        return {"index": file(d / "index")}
+
+    monkeypatch.setattr(driver, "launch", launch)
+    monkeypatch.setattr(driver, "memory", lambda *args, **kwargs: {"shared_bytes": 20})
+    monkeypatch.setattr(
+        driver, "compare", lambda *args: dict(token_matches=60, round_matches=60, same_workload=True)
+    )
+    monkeypatch.setattr(driver, "bind_msprof", lambda *args: {"file": desc})
+
+    def profile(d, case, *args):
+        assert case == failed / "p0-r128" / d.name.removeprefix("profile-")
+        return {"task_ms": {}}
+
+    monkeypatch.setattr(driver, "profile_tasks", profile)
+    args = SimpleNamespace(from_run=base.name, resume=failed.name, split_gate=False)
+    assert driver.run(out, args, {}) == "MEASURED_AND_PROFILED"
+    assert measured == ["l", "s"]
 
 
 def fixture(*, gate=False):
