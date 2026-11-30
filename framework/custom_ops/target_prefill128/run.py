@@ -21,6 +21,16 @@ from winners import REPO
 HERE = Path(__file__).resolve().parent
 
 
+def schema_key(stages, stage_name, descriptor):
+    # Older receipts included the new run's absolute schema path. Retain the
+    # old encoding only when its verified receipt identifies the same bytes.
+    if stage_name in stages.previous:
+        old = stages.completed(stage_name)["contract"]["inputs"][4]
+        if isinstance(old, dict) and all(old.get(k) == descriptor[k] for k in ("bytes", "sha256")):
+            return old
+    return descriptor["sha256"]
+
+
 def run(out, args, result):
     base = run_path(out.parent, args.from_run, "target-gate-up-e2e-")
     original = c.read(base / "result.json")
@@ -82,7 +92,14 @@ def run(out, args, result):
             )
         air = stage(
             "air" + suffix,
-            [source["air"], source["payloads"], panels, wide_gate, desc, c.sha(HERE / "wide_graph.py")],
+            [
+                source["air"],
+                source["payloads"],
+                panels,
+                wide_gate,
+                schema_key(stages, "air" + suffix, desc),
+                c.sha(HERE / "wide_graph.py"),
+            ],
             lambda d: export(d, desc, source, panels, wide_gate=wide_gate),
         )
         panel = old_panel

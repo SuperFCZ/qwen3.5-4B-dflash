@@ -17,13 +17,43 @@ from measure128 import extend_plan, residents
 from experiment128 import reference_writes
 
 
-def test_resume_checked_model_through_runner_and_both_cohorts(tmp_path, monkeypatch):
+def load_driver():
     import importlib.util
 
     path = Path(__file__).resolve().parents[1] / "run.py"
     spec = importlib.util.spec_from_file_location("prefill128_driver", path)
     driver = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(driver)
+    return driver
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_air_resume_uses_schema_bytes_across_new_run_directories(tmp_path, legacy):
+    driver = load_driver()
+    old, new = tmp_path / "old", tmp_path / "new"
+    for directory in (old, new):
+        directory.mkdir()
+        (directory / "cann-ge.desc").write_bytes(b"ge-schema")
+    record = c.identity(old / "cann-ge.desc")
+    current = c.identity(new / "cann-ge.desc")
+
+    def contract(key):
+        return dict(inputs=["air", [], {}, True, key, "graph-code"])
+
+    first = driver.Stages(old, None)
+    first.run(
+        "air", contract(record if legacy else driver.schema_key(first, "air", record)), lambda d: "frozen"
+    )
+    resumed = driver.Stages(new, old)
+    reuse = driver.schema_key(resumed, "air", current)
+    assert resumed.run("air", contract(reuse), lambda d: pytest.fail("re-exported identical graph")) == "frozen"
+    (new / "cann-ge.desc").write_bytes(b"new-bytes")
+    changed = driver.schema_key(resumed, "air", c.identity(new / "cann-ge.desc"))
+    assert resumed.run("air", contract(changed), lambda d: "rebuilt") == "rebuilt"
+
+
+def test_resume_checked_model_through_runner_and_both_cohorts(tmp_path, monkeypatch):
+    driver = load_driver()
 
     def file(path, content=""):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,7 +125,7 @@ def test_resume_checked_model_through_runner_and_both_cohorts(tmp_path, monkeypa
 
     class Stages:
         def __init__(self, current, prior):
-            pass
+            self.previous = {}
 
         def completed(self, name):
             return dict(result=prior[name], contract=dict(inputs=[desc, [], [], binding, str(tmp_path), atc]))
