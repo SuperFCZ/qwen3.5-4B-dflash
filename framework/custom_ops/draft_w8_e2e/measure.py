@@ -113,7 +113,7 @@ def launch(d, history, plan, exe, env, *, canary=False, reference_command=None):
         (
             "One candidate-only zh_explain generation, 0 warmup + 1 run; device check"
             if canary
-            else "20 archived prompts, 8 short + 12 long; Target Prefill → optimized Draft C16/C64 → Chunk Verify/commit"
+            else f"{len(selected)} archived prompts; Target Prefill → optimized Draft C16/C64 → Chunk Verify/commit"
         ),
         flush=True,
     )

@@ -1,0 +1,192 @@
+"""Compare both measured prompt cohorts to their original K15 generations."""
+
+from collections import Counter
+import csv
+import json
+import math
+import re
+
+from wide_graph import MM, OP, c, require
+from context_measure import stats, timings
+from conv_window_check import archived
+from diagnose_calls import export_csv
+from full_measure import replay
+from measure import compare_generation
+from run_workspace import request_summary
+
+
+def extend_plan(folder, base, model):
+    lines = c.verify(base).read_text().splitlines()
+    require(
+        lines[-1] == "done" and not any(s.startswith("graph target_prefill128 ") for s in lines),
+        "wrong original plan",
+    )
+    om = model["om"]
+    lines[-1] = "graph target_prefill128 " + json.dumps(str(c.verify(om))) + " " + om["sha256"]
+    for side, mark in (("inputs", "I"), ("outputs", "O")):
+        for port in model["abi"][side]:
+            shape = port["shape"]
+            lines.append(" ".join(map(str, (mark, port["name"], port["dtype"], len(shape), *shape))))
+    path = folder / "chunk-plan.txt"
+    path.write_text("\n".join([*lines, "end", "done", ""]))
+    return c.identity(path)
+
+
+def batch(folder, history, group):
+    prompts = [p for p in history["prompts"] if p["group"] == group]
+    lines = c.verify(history["batch"]).read_text().splitlines()
+    require(len(lines) == len(history["prompts"]) + 1, "archived batch length differs")
+    chosen = []
+    for line, p in zip(lines[1:], history["prompts"], strict=True):
+        require(line.split()[0] == p["id"], "different prompt order")
+        if p["group"] == group:
+            chosen.append(line)
+    path = folder / ("prompts-" + group + ".txt")
+    path.write_text("\n".join([lines[0], *chosen, ""]))
+    return dict(prompts=prompts, batch=c.identity(path))
+
+
+def residents(prompts):
+    pages = [(len(p["tokens"]) + 63) // 64 for p in prompts]
+    return 5 + int(any(n % 2 for n in pages)) + int(any(n > 1 for n in pages))
+
+
+def compare(folder, history, control, candidate, old_plan, plan, previous_groups):
+    rows = {"m64": [], "candidate": []}
+    agreement = {}
+    for p in history["prompts"]:
+        name, group = p["id"], p["group"]
+        a = c.read(c.verify(control["reports"][name]))
+        b = c.read(c.verify(candidate[group]["reports"][name]))
+        abi = dict(
+            a["abi"],
+            graph_count=a["abi"]["graph_count"] + 1,
+            om_count=a["abi"]["om_count"] + 1,
+            target_prefill128=True,
+        )
+        protocol = dict(a["protocol"], max_resident_models=candidate[group]["residents"])
+        require(abi == b["abi"] and protocol == b["protocol"], "unexpected ABI/protocol change at " + name)
+        agreement[name] = compare_generation(a["dflash"], b["dflash"])
+        for k, obj, ref in (("m64", a, old_plan), ("candidate", b, plan)):
+            for i, v in enumerate(timings(obj, p, ref, context=True)):
+                rows[k].append(dict(v, group=group, prompt=name, repetition=i))
+    groups = {}
+    for group in ("long", "short", "all"):
+        groups[group] = {}
+        for k, data in rows.items():
+            sample = [x for x in data if group == "all" or x["group"] == group]
+            s = request_summary(sample)
+            pairs = (
+                [x for r in sample for x in r["prefill_m128"]]
+                if k == "candidate"
+                else [
+                    sum(r["prefill_m64"][i : i + 2])
+                    for r in sample
+                    for i in range(0, len(r["prefill_m64"]) - 1, 2)
+                ]
+            )
+            s["paired_pages_ms"] = stats(pairs)
+            s["single_calls"] = sum(len(r["prefill_m64"]) for r in sample)
+            groups[group][k] = s
+        a, b = groups[group].values()
+        require(
+            all(
+                a[k] == previous_groups[group]["gate_up"][k]
+                for k in (
+                    "generation_tok_s",
+                    "prefill",
+                    "decode",
+                    "total",
+                    "tokens",
+                    "accepted",
+                    "proposed",
+                    "verify",
+                )
+            ),
+            "archived denominator differs for " + group,
+        )
+        require(
+            a["single_calls"] == b["single_calls"] + 2 * b["paired_pages_ms"]["count"]
+            and a["context"]["count"] == b["context"]["count"]
+            and a["prefill_head"]["count"] == b["prefill_head"]["count"],
+            "different number of logical Target/Draft pages or final Heads",
+        )
+        print(
+            f"{group} Generation tok/s {a['generation_tok_s']:.3f} -> {b['generation_tok_s']:.3f} "
+            f"({100 * (b['generation_tok_s'] / a['generation_tok_s'] - 1):+.2f}%), "
+            f"M64/M128 calls {a['single_calls']}/0 -> {b['single_calls']}/{b['paired_pages_ms']['count']}",
+            flush=True,
+        )
+        for phase in ("prefill", "decode", "total", "paired_pages_ms"):
+            if a[phase]["count"]:
+                fields = ("mean_ms", "median_ms", "p95_ms")
+                print(
+                    "  "
+                    + phase
+                    + " mean/P50/P95 ms "
+                    + " -> ".join("/".join(f"{s[phase][f]:.3f}" for f in fields) for s in (a, b)),
+                    flush=True,
+                )
+    matches = sum(x["matching_repetitions"] for x in agreement.values())
+    traces = sum(x["round_traces_matched"] for x in agreement.values())
+    a, b = groups["all"].values()
+    same_work = all(a[k] == b[k] for k in ("tokens", "accepted", "proposed")) and all(
+        a[k]["count"] == b[k]["count"] for k in ("verify", "draft_c16", "draft_c64", "context", "prefill_head")
+    )
+    for key in ("draft", "verify"):
+        print(
+            f"  {key} {a[key]['count']}/{b[key]['count']} calls, mean ms "
+            f"{a[key]['mean_ms']} -> {b[key]['mean_ms']}",
+            flush=True,
+        )
+    print(
+        f"Tokens and stops {matches}/60; full proposal/Verify traces {traces}/60; "
+        f"generated tokens {a['tokens']} -> {b['tokens']}; accepted/proposed "
+        f"{a['accepted']}/{a['proposed']} -> {b['accepted']}/{b['proposed']}; same generation workload {same_work}",
+        flush=True,
+    )
+    for name, result in agreement.items():
+        if result["differences"]:
+            print(name, "first difference", result["differences"][0], flush=True)
+    c.write(folder / "agreement.json", agreement)
+    return dict(
+        groups=groups,
+        token_matches=matches,
+        round_matches=traces,
+        same_workload=same_work,
+        measurements=len(rows["candidate"]),
+        agreement=c.identity(folder / "agreement.json"),
+    )
+
+
+def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expected):
+    sample = archived(case, model["abi"])
+    proof = replay(folder, runner, model, sample, env, label, workspace=workspace, profiler=tool)
+    require(proof["matched"], "profiled outputs differ from the unprofiled replay: " + label)
+    export_csv(folder, tool, env)
+    (path,) = (folder / "profiler").rglob("op_summary*.csv")
+    sums, projections = Counter(), Counter()
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        for raw in csv.DictReader(f):
+            r = {re.sub("[^a-z0-9]", "", k.lower()): v for k, v in raw.items() if k}
+            kind = r.get("optype", "")
+            if kind not in (
+                MM,
+                OP,
+                "ChunkGatedDeltaRule",
+                "CacheUpdate",
+                "DynamicQuant",
+                "AdnFusedInferAttention",
+            ) and not any(t in kind.lower() for t in ("transpose", "concat", "slice", "transdata")):
+                continue
+            duration = float(r["taskdurationus"])
+            require(math.isfinite(duration) and duration >= 0, "invalid profiler duration at " + kind)
+            sums[kind] += duration / 2000  # two guarded executions, microseconds to milliseconds
+            if kind in (MM, OP):
+                projections[(kind, r["opname"])] += 1
+    require(
+        Counter(k for k, _ in projections) == Counter({MM: 184, OP: expected})
+        and set(projections.values()) == {2},
+        "profile did not capture two complete projection inventories",
+    )
+    return dict(csv=c.identity(path), task_ms=dict(sums), execution=proof["execution"])

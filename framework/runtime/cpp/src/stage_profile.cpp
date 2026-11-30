@@ -431,6 +431,12 @@ std::string ProfileChunk(AclChunkExecutor& executor,
     const std::size_t expected =
         stage == "prefill" ? (prompt.size() + 63) / 64 : 1;
     std::map<std::string, std::size_t> expected_calls{{graph, expected}};
+    const bool wide = stage == "prefill" && executor.has_target_prefill128();
+    if (wide) {
+      expected_calls.clear();
+      if (expected / 2) expected_calls["target_prefill128"] = expected / 2;
+      if (expected % 2) expected_calls[graph] = 1;
+    }
     const bool split_prefill = stage == "prefill" && executor.has_separate_prefill_head();
     if (split_prefill) expected_calls["target_prefill_head"] = 1;
     Require(captured == expected_calls,
@@ -451,9 +457,14 @@ std::string ProfileChunk(AclChunkExecutor& executor,
       report << ",\"target_decode\":" << (stage == "decode");
     report << '}';
     if (split_prefill) report << ",\"split_target_prefill_head\":true";
-    report << ",\"captured_graph_calls\":{" << Quote(graph) << ':' << expected;
-    if (split_prefill) report << ",\"target_prefill_head\":1";
-    report << "},\"stage_scope\":" << Quote(Scope(stage))
+    report << ",\"captured_graph_calls\":{";
+    bool comma = false;
+    for (const auto& item : expected_calls) {
+      if (comma) report << ',';
+      report << Quote(item.first) << ':' << item.second;
+      comma = true;
+    }
+    report << "},\"stage_scope\":" << Quote(wide ? "one complete Target Prefill with 128/64-row dispatch and final Head" : Scope(stage))
            << ",\"warmup_iterations\":" << p.warmup
            << ",\"proposal_count\":" << ((stage == "draft" || stage == "verify") ? proposal_count : 0)
            << ",\"warmup_output_match\":" << (p.warmup ? "true" : "null")

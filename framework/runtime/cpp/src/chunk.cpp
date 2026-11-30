@@ -65,6 +65,27 @@ void ValidateContextPrefill(const ChunkGraph& context, const ChunkGraph& draft) 
               std::equal(context.outputs.begin(), context.outputs.end(), context.inputs.begin() + 3, same),
           "context-only Prefill feature or ordered KV ports differ from the full Draft");
 }
+
+void ValidateWidePrefill(const ChunkGraph& normal, const ChunkGraph& wide) {
+  Require(normal.inputs.size() == wide.inputs.size() && normal.outputs.size() >= 2 &&
+              wide.outputs.size() == normal.outputs.size() + 1 &&
+              normal.inputs.front().name == "input_ids" &&
+              normal.inputs.front().shape == std::vector<std::int64_t>{1, 64} &&
+              normal.outputs[1].name == "features" && normal.outputs[1].dtype == "float16" &&
+              normal.outputs[1].shape.size() == 3 && normal.outputs[1].shape[1] == 64,
+          "invalid two-page Prefill interface");
+  const auto same = [](const TensorSpec& a, const TensorSpec& b) {
+    return a.name == b.name && a.dtype == b.dtype && a.shape == b.shape;
+  };
+  auto ids = normal.inputs.front();
+  ids.shape[1] = 128;
+  auto second = normal.outputs[1];
+  second.name = "features_next64";
+  Require(same(ids, wide.inputs.front()) && same(second, wide.outputs.back()) &&
+              std::equal(normal.inputs.begin() + 1, normal.inputs.end(), wide.inputs.begin() + 1, same) &&
+              std::equal(normal.outputs.begin(), normal.outputs.end(), wide.outputs.begin(), same),
+          "M128 Prefill controls, states or feature pages differ from M64");
+}
 }  // namespace
 
 bool IsVerifyDiscardState(const std::string& name) {
@@ -108,7 +129,7 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
                                                result.draft_policy == "static_draft16_64_oms"),
           "chunk plan needs single_draft16_64_gears; regenerate the plan with current AIR/OM and runner");
   const std::set<std::string> roles{"target_prefill", "target_decode",
-                                    "target_verify", "draft", "draft_context64", "target_prefill_head"};
+                                    "target_verify", "draft", "draft_context64", "target_prefill_head", "target_prefill128"};
   while (input >> word && word == "graph") {
     ChunkGraph graph;
     std::string filename;
@@ -200,6 +221,11 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
           "ordinary/paired execution requires target_decode");
   if (result.graphs.count("draft_context64"))
     ValidateContextPrefill(result.graphs.at("draft_context64"), result.graphs.at("draft"));
+  if (result.graphs.count("target_prefill128")) {
+    Require(result.graphs.count("draft_context64") && result.graphs.count("target_prefill_head"),
+            "two-page Prefill requires the cache-only Draft and separate vocabulary Head");
+    ValidateWidePrefill(result.graphs.at("target_prefill"), result.graphs.at("target_prefill128"));
+  }
   const auto& first = result.graphs.at("target_prefill").outputs.front();
   const bool split = result.graphs.count("target_prefill_head") != 0;
   Require((first.name == "prefill_head_input") == split, "incomplete split Target Prefill plan");

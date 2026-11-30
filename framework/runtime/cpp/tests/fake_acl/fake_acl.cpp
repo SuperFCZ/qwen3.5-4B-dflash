@@ -147,7 +147,9 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
     log << "[\"" << model.role << "\"," << (active && std::filesystem::exists(active) ? "true" : "false")
         << ',' << start << ',' << valid << "]\n";
   }
-  if (start < 0 || valid < 0 || (valid == 0 && model.role != "draft") || valid > 64) return 23;
+  const bool wide = model.role == "target_prefill128";
+  if (start < 0 || valid < 0 || (valid == 0 && model.role != "draft") ||
+      valid > (wide ? 128 : 64) || (wide && (valid <= 64 || start % 64))) return 23;
   std::size_t committed = static_cast<std::size_t>(valid);
   if (model.role == "draft") {
     if (const auto* expected = std::getenv("QWEN35_FAKE_CONSTANT_EXPECT")) {
@@ -254,9 +256,16 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
     if (out.count("features")) {
       std::memset(out.at("features")->data, 0, out.at("features")->size);
       const auto feature_stride = out.at("features")->size / 64 / sizeof(std::uint16_t);
-      for (int row = 0; row < valid; ++row)
+      for (int row = 0; row < std::min<int>(valid, 64); ++row)
         static_cast<std::uint16_t*>(out.at("features")->data)[row * feature_stride] =
             static_cast<std::uint16_t>(start + row);
+      if (wide) {
+        auto* next = out.at("features_next64");
+        std::memset(next->data, 0, next->size);
+        for (int row = 64; row < valid; ++row)
+          static_cast<std::uint16_t*>(next->data)[(row - 64) * feature_stride] =
+              static_cast<std::uint16_t>(start + row);
+      }
       if (variation == "prefill_features" && model.role == "target_prefill" && call_number == 2)
         static_cast<unsigned char*>(out.at("features")->data)[
             ((valid - 1) / 16 * 16) * feature_stride * sizeof(std::uint16_t) + 2] = 1;

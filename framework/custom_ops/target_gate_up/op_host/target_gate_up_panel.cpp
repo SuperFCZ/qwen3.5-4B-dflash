@@ -36,7 +36,8 @@ ge::graphStatus Tile(gert::TilingContext* ctx) {
     if (x.GetDimNum()!=3 || b.GetDimNum()!=5) return ge::GRAPH_FAILED;
     const int m = x.GetDim(1), n = b.GetDim(1)*32;
     const bool packedA = x.GetDim(0) == K/32 && x.GetDim(2) == 32;
-    if ((!packedA && (x.GetDim(0)!=1 || x.GetDim(2)!=K)) || (m!=16 && m!=64) ||
+    const bool widePrefill = m == 128 && n == 128 && packedA;
+    if ((!packedA && (x.GetDim(0)!=1 || x.GetDim(2)!=K)) || (m!=16 && m!=64 && !widePrefill) ||
         (n!=128 && n!=256) || b.GetDim(0)!=2*N/n || b.GetDim(2)!=K/16 ||
         b.GetDim(3)!=16 || b.GetDim(4)!=32) return ge::GRAPH_FAILED;
     for (size_t i = 2; i < 5; ++i) {
@@ -47,7 +48,8 @@ ge::graphStatus Tile(gert::TilingContext* ctx) {
     const auto* dq = attr->GetAttrPointer<int64_t>(0);
     const auto* pf = attr->GetAttrPointer<int64_t>(1);
     const int cubeDequant = dq ? *dq : 1, prefetch = pf ? *pf : 0;
-    if (cubeDequant<0 || cubeDequant>1 || prefetch<0 || prefetch>1 || (prefetch && (n!=128 || !cubeDequant))) return ge::GRAPH_FAILED;
+    if (cubeDequant<0 || cubeDequant>1 || prefetch<0 || prefetch>1 || (prefetch && (n!=128 || !cubeDequant))
+        || (widePrefill && (!cubeDequant || prefetch))) return ge::GRAPH_FAILED;
     auto platform = platform_ascendc::PlatformAscendC(ctx->GetPlatformInfo());
     uint64_t ub=0,l1=0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
