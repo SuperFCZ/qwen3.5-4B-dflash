@@ -645,10 +645,11 @@ void WriteReport(
   const bool context_prefill = chunk && chunk->has_context_only_prefill();
   const bool split_head = chunk && chunk->has_separate_prefill_head();
   const bool prefill128 = chunk && chunk->has_target_prefill128();
+  const bool prefill256 = chunk && chunk->has_target_prefill256();
   std::size_t max_resident = 1;
   if (chunk) {
     max_resident = (arguments.low_memory || arguments.mode == "dflash" ? 3 : 4)
-        + context_prefill + split_head + prefill128
+        + context_prefill + split_head + prefill128 + prefill256
         + (chunk->draft_prefill_policy() == "static_draft16_64_oms");
     if (prefill128 && arguments.mode == "dflash") max_resident = chunk->resident_om_count();
   }
@@ -671,13 +672,14 @@ void WriteReport(
   if (arguments.model_kind == "chunk") {
     output << "\"abi\":{\"id\":\""
            << JsonEscape(dynamic_cast<const qwen35::dflash::ChunkExecutor&>(executor).abi_id())
-           << "\",\"graph_count\":" << (4 + context_prefill + split_head + prefill128) << ",\"draft_context_rows\":16"
+           << "\",\"graph_count\":" << (4 + context_prefill + split_head + prefill128 + prefill256) << ",\"draft_context_rows\":16"
            << ",\"draft_context_gears\":[16,64],\"draft_prefill_policy\":\""
            << JsonEscape(dynamic_cast<const qwen35::dflash::ChunkExecutor&>(executor).draft_prefill_policy())
            << "\",\"om_count\":" << chunk->om_count()
            << (context_prefill ? ",\"context_only_prefill\":true" : "")
            << (split_head ? ",\"split_target_prefill_head\":true" : "")
            << (prefill128 ? ",\"target_prefill128\":true" : "")
+           << (prefill256 ? ",\"target_prefill256\":true" : "")
            << ",\"sequence_length\":";
   } else {
     output << "\"abi\":{\"input_names\":[\"input_ids\",\"attention_mask\"],"
@@ -950,6 +952,7 @@ int main(int argc, char** argv) {
     if (arguments.model_kind == "chunk") {
       std::vector<std::size_t> lengths;
       for (const auto& item : arguments.prompt_batch) lengths.push_back(item.tokens.size());
+      if (lengths.empty() && !arguments.prompt_token_ids.empty()) lengths.push_back(arguments.prompt_token_ids.size());
       executor = std::make_unique<qwen35::dflash::AclChunkExecutor>(
           arguments.model, arguments.device_id,
           arguments.low_memory && arguments.mode == "paired" ? "ordinary" : arguments.mode,

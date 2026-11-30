@@ -357,10 +357,17 @@ class AclChunkExecutor::Impl {
         device_id(device), share_workspace(share_workspace), workspace_pages(pages) {
     Require(device >= 0, "negative device ID");
     if (!batch_lengths.empty() && plan.graphs.count("target_prefill128")) {
-      need_single_page = std::any_of(batch_lengths.begin(), batch_lengths.end(),
-          [](std::size_t n) { return ((n + 63) / 64) % 2 != 0; });
-      need_paired_pages = std::any_of(batch_lengths.begin(), batch_lengths.end(),
-          [](std::size_t n) { return n > 64; });
+      const bool has_quad = plan.graphs.count("target_prefill256") != 0;
+      need_single_page = need_paired_pages = need_quad_pages = false;
+      for (auto length : batch_lengths) {
+        auto pages = (length + 63) / 64;
+        if (has_quad) {
+          need_quad_pages |= pages >= 4;
+          pages %= 4;
+        }
+        need_paired_pages |= pages >= 2;
+        need_single_page |= pages % 2 != 0;
+      }
     }
     std::cerr << "[chunk-runtime] verify_gdr="
               << (plan.abi == "qwen35-dflash-mtp-v1" || plan.abi == "qwen35-dflash-mtp-v2" ? "mtp" : "chunk")
@@ -392,7 +399,8 @@ class AclChunkExecutor::Impl {
           (item.first == "target_verify" || item.first == "draft" || item.first == "draft_context64"))
         continue;
       if ((item.first == "target_prefill" && !need_single_page) ||
-          (item.first == "target_prefill128" && !need_paired_pages)) continue;
+          (item.first == "target_prefill128" && !need_paired_pages) ||
+          (item.first == "target_prefill256" && !need_quad_pages)) continue;
       expanded.push_back(item.second);
       if (!item.second.static_model64.empty()) {
         auto alternate = item.second;
@@ -538,7 +546,8 @@ class AclChunkExecutor::Impl {
     cleanup.allocated_device_bytes += buffer->bytes;
     // Discard outputs have private graph-scoped device allocations. No host
     // allocation means Call queues neither H2D nor D2H for them.
-    if (!State(spec.name) && spec.name != "features" && spec.name != "features_next64" && spec.name != "prefill_head_input" &&
+    if (!State(spec.name) && spec.name != "features" && spec.name != "features_next64" &&
+        spec.name != "features_next128" && spec.name != "features_next192" && spec.name != "prefill_head_input" &&
         spec.name.rfind("draft_weight_", 0) != 0 &&
         !IsVerifyDiscardState(spec.name))
       Check(aclrtMallocHost(&buffer->host, buffer->bytes), "aclrtMallocHost");
@@ -787,24 +796,28 @@ class AclChunkExecutor::Impl {
     const bool split_head = models.count("target_prefill_head") != 0;
     const bool cache_only = models.count("draft_context64") != 0;
     const bool use_pairs = models.count("target_prefill128") != 0;
+    const bool use_quads = models.count("target_prefill256") != 0;
     for (std::size_t offset = 0; offset < ids.size();) {
-      const bool wide = use_pairs && ids.size() - offset > 64;
-      const auto rows = std::min<std::size_t>(wide ? 128 : 64, ids.size() - offset);
-      const std::string body = wide ? "target_prefill128" : "target_prefill";
+      const auto remaining = ids.size() - offset;
+      std::size_t pages = 1;
+      if (use_quads && remaining > 192) pages = 4;
+      else if (use_pairs && remaining > 64) pages = 2;
+      const auto rows = std::min(pages * 64, remaining);
+      const std::string body = pages == 1 ? "target_prefill" : "target_prefill" + std::to_string(pages * 64);
       Inputs(body,
              {ids.begin() + offset, ids.begin() + offset + rows});
       Call(body);
-      if (wide && draft) {
-        Require(cache_only && draft_cursor == offset, "first M128 feature page has an inconsistent cursor");
-        Scalar("start_position", static_cast<std::int64_t>(offset));
+      for (std::size_t p = 1; draft && p < pages; ++p) {
+        Require(cache_only && draft_cursor == offset + (p - 1) * 64, "prefill feature page has an inconsistent cursor");
+        Scalar("start_position", static_cast<std::int64_t>(draft_cursor));
         Scalar("valid_rows", 64);
         Call("draft_context64");
         Swap('d');
         draft_cursor += 64;
         auto& first = *memory.at("features");
-        auto& second = *memory.at("target_prefill128.features_next64");
-        Check(aclrtMemcpyAsync(first.device, first.bytes, second.device, second.bytes,
-                               ACL_MEMCPY_DEVICE_TO_DEVICE, stream), "M128 second feature page");
+        auto& next = *memory.at(body + ".features_next" + std::to_string(p * 64));
+        Check(aclrtMemcpyAsync(first.device, first.bytes, next.device, next.bytes,
+                               ACL_MEMCPY_DEVICE_TO_DEVICE, stream), "copy next Prefill feature page");
       }
       if (!split_head) {
         token = Tokens("target_prefill").at(0);
@@ -815,8 +828,8 @@ class AclChunkExecutor::Impl {
         token = Tokens("target_prefill_head").at(0);
       }
       Swap('t');
-      feature_start = offset + (wide ? 64 : 0);
-      feature_rows = rows - (wide ? 64 : 0);
+      feature_start = offset + (pages - 1) * 64;
+      feature_rows = rows - (pages - 1) * 64;
       cursor += rows;
       offset += rows;
       if (draft && cursor < ids.size()) {
@@ -1282,7 +1295,7 @@ class AclChunkExecutor::Impl {
   int device_id;
   bool share_workspace;
   WorkspacePages workspace_pages;
-  bool need_single_page = true, need_paired_pages = true;
+  bool need_single_page = true, need_paired_pages = true, need_quad_pages = true;
   bool initialized = false, device_set = false, invalid = true, cleaned = false;
   aclrtContext context = nullptr;
   aclrtStream stream = nullptr;
@@ -1337,6 +1350,7 @@ std::string AclChunkExecutor::draft_prefill_policy() const { return impl_->plan.
 bool AclChunkExecutor::has_context_only_prefill() const { return impl_->plan.graphs.count("draft_context64") != 0; }
 bool AclChunkExecutor::has_separate_prefill_head() const { return impl_->plan.graphs.count("target_prefill_head") != 0; }
 bool AclChunkExecutor::has_target_prefill128() const { return impl_->plan.graphs.count("target_prefill128") != 0; }
+bool AclChunkExecutor::has_target_prefill256() const { return impl_->plan.graphs.count("target_prefill256") != 0; }
 std::size_t AclChunkExecutor::resident_om_count() const { return impl_->models.size(); }
 std::size_t AclChunkExecutor::om_count() const {
   return impl_->plan.graphs.size() + (impl_->plan.draft_policy == "static_draft16_64_oms");

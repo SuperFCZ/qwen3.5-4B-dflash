@@ -147,9 +147,9 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
     log << "[\"" << model.role << "\"," << (active && std::filesystem::exists(active) ? "true" : "false")
         << ',' << start << ',' << valid << "]\n";
   }
-  const bool wide = model.role == "target_prefill128";
+  const int gear = model.role == "target_prefill256" ? 256 : model.role == "target_prefill128" ? 128 : 64;
   if (start < 0 || valid < 0 || (valid == 0 && model.role != "draft") ||
-      valid > (wide ? 128 : 64) || (wide && (valid <= 64 || start % 64))) return 23;
+      valid > gear || (gear > 64 && (valid <= gear - 64 || start % 64))) return 23;
   std::size_t committed = static_cast<std::size_t>(valid);
   if (model.role == "draft") {
     if (const auto* expected = std::getenv("QWEN35_FAKE_CONSTANT_EXPECT")) {
@@ -259,11 +259,11 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
       for (int row = 0; row < std::min<int>(valid, 64); ++row)
         static_cast<std::uint16_t*>(out.at("features")->data)[row * feature_stride] =
             static_cast<std::uint16_t>(start + row);
-      if (wide) {
-        auto* next = out.at("features_next64");
+      for (int p = 64; p < gear; p += 64) {
+        auto* next = out.at("features_next" + std::to_string(p));
         std::memset(next->data, 0, next->size);
-        for (int row = 64; row < valid; ++row)
-          static_cast<std::uint16_t*>(next->data)[(row - 64) * feature_stride] =
+        for (int row = p; row < std::min<int>(valid, p + 64); ++row)
+          static_cast<std::uint16_t*>(next->data)[(row - p) * feature_stride] =
               static_cast<std::uint16_t>(start + row);
       }
       if (variation == "prefill_features" && model.role == "target_prefill" && call_number == 2)

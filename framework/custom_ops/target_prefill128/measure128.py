@@ -15,14 +15,15 @@ from measure import compare_generation
 from run_workspace import request_summary
 
 
-def extend_plan(folder, base, model):
+def extend_plan(folder, base, model, rows=128):
     lines = c.verify(base).read_text().splitlines()
+    role = f"target_prefill{rows}"
     require(
-        lines[-1] == "done" and not any(s.startswith("graph target_prefill128 ") for s in lines),
+        rows in (128, 256) and lines[-1] == "done" and not any(s.startswith(f"graph {role} ") for s in lines),
         "wrong original plan",
     )
     om = model["om"]
-    lines[-1] = "graph target_prefill128 " + json.dumps(str(c.verify(om))) + " " + om["sha256"]
+    lines[-1] = f"graph {role} " + json.dumps(str(c.verify(om))) + " " + om["sha256"]
     for side, mark in (("inputs", "I"), ("outputs", "O")):
         for port in model["abi"][side]:
             shape = port["shape"]
@@ -46,28 +47,29 @@ def batch(folder, history, group):
     return dict(prompts=prompts, batch=c.identity(path))
 
 
-def residents(prompts):
+def residents(prompts, width=128):
     pages = [(len(p["tokens"]) + 63) // 64 for p in prompts]
-    return 5 + int(any(n % 2 for n in pages)) + int(any(n > 1 for n in pages))
+    require(width in (128, 256), "unknown Prefill gear")
+    quads = width == 256 and any(n >= 4 for n in pages)
+    remaining = [n % 4 for n in pages] if width == 256 else pages
+    return 5 + int(any(n % 2 for n in remaining)) + int(any(n >= 2 for n in remaining)) + int(quads)
 
 
-def compare(folder, history, control, candidate, old_plan, plan, previous_groups):
-    rows = {"m64": [], "candidate": []}
+def compare(folder, history, control, candidate, old_plan, plan, previous_groups, *, width=128):
+    require(width in (128, 256), "unknown Prefill gear")
+    reference = f"m{width // 2}"
+    rows = {reference: [], "candidate": []}
     agreement = {}
     for p in history["prompts"]:
         name, group = p["id"], p["group"]
         a = c.read(c.verify(control["reports"][name]))
         b = c.read(c.verify(candidate[group]["reports"][name]))
-        abi = dict(
-            a["abi"],
-            graph_count=a["abi"]["graph_count"] + 1,
-            om_count=a["abi"]["om_count"] + 1,
-            target_prefill128=True,
-        )
+        abi = dict(a["abi"], graph_count=a["abi"]["graph_count"] + 1, om_count=a["abi"]["om_count"] + 1)
+        abi[f"target_prefill{width}"] = True
         protocol = dict(a["protocol"], max_resident_models=candidate[group]["residents"])
         require(abi == b["abi"] and protocol == b["protocol"], "unexpected ABI/protocol change at " + name)
         agreement[name] = compare_generation(a["dflash"], b["dflash"])
-        for k, obj, ref in (("m64", a, old_plan), ("candidate", b, plan)):
+        for k, obj, ref in ((reference, a, old_plan), ("candidate", b, plan)):
             for i, v in enumerate(timings(obj, p, ref, context=True)):
                 rows[k].append(dict(v, group=group, prompt=name, repetition=i))
     groups = {}
@@ -76,22 +78,24 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
         for k, data in rows.items():
             sample = [x for x in data if group == "all" or x["group"] == group]
             s = request_summary(sample)
+            previous_gear = f"prefill_{reference}"
             pairs = (
-                [x for r in sample for x in r["prefill_m128"]]
+                [x for r in sample for x in r[f"prefill_m{width}"]]
                 if k == "candidate"
                 else [
-                    sum(r["prefill_m64"][i : i + 2])
+                    sum(r[previous_gear][i : i + 2])
                     for r in sample
-                    for i in range(0, len(r["prefill_m64"]) - 1, 2)
+                    for i in range(0, len(r[previous_gear]) - 1, 2)
                 ]
             )
             s["paired_pages_ms"] = stats(pairs)
             s["single_calls"] = sum(len(r["prefill_m64"]) for r in sample)
+            s["gear_calls"] = {str(m): sum(len(r[f"prefill_m{m}"]) for r in sample) for m in (64, 128, 256)}
             groups[group][k] = s
         a, b = groups[group].values()
         require(
             all(
-                a[k] == previous_groups[group]["gate_up"][k]
+                a[k] == previous_groups[group]["gate_up" if width == 128 else "candidate"][k]
                 for k in (
                     "generation_tok_s",
                     "prefill",
@@ -106,7 +110,9 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
             "archived denominator differs for " + group,
         )
         require(
-            a["single_calls"] == b["single_calls"] + 2 * b["paired_pages_ms"]["count"]
+            sum(int(m) // 64 * n for m, n in a["gear_calls"].items())
+            == sum(int(m) // 64 * n for m, n in b["gear_calls"].items())
+            and a["paired_pages_ms"]["count"] == b["paired_pages_ms"]["count"]
             and a["context"]["count"] == b["context"]["count"]
             and a["prefill_head"]["count"] == b["prefill_head"]["count"],
             "different number of logical Target/Draft pages or final Heads",
@@ -114,7 +120,7 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
         print(
             f"{group} Generation tok/s {a['generation_tok_s']:.3f} -> {b['generation_tok_s']:.3f} "
             f"({100 * (b['generation_tok_s'] / a['generation_tok_s'] - 1):+.2f}%), "
-            f"M64/M128 calls {a['single_calls']}/0 -> {b['single_calls']}/{b['paired_pages_ms']['count']}",
+            f"M64/M128/M256 calls " + " -> ".join("/".join(map(str, v["gear_calls"].values())) for v in (a, b)),
             flush=True,
         )
         for phase in ("prefill", "decode", "total", "paired_pages_ms"):
@@ -159,7 +165,7 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
     )
 
 
-def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expected):
+def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expected, *, panel_op=OP):
     sample = archived(case, model["abi"])
     proof = replay(folder, runner, model, sample, env, label, workspace=workspace, profiler=tool)
     require(proof["matched"], "profiled outputs differ from the unprofiled replay: " + label)
@@ -172,7 +178,7 @@ def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expe
             kind = r.get("optype", "")
             if kind not in (
                 MM,
-                OP,
+                panel_op,
                 "ChunkGatedDeltaRule",
                 "CacheUpdate",
                 "DynamicQuant",
@@ -182,10 +188,10 @@ def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expe
             duration = float(r["taskdurationus"])
             require(math.isfinite(duration) and duration >= 0, "invalid profiler duration at " + kind)
             sums[kind] += duration / 2000  # two guarded executions, microseconds to milliseconds
-            if kind in (MM, OP):
+            if kind in (MM, panel_op):
                 projections[(kind, r["opname"])] += 1
     require(
-        Counter(k for k, _ in projections) == Counter({MM: 184, OP: expected})
+        Counter(k for k, _ in projections) == Counter({MM: 184, panel_op: expected})
         and set(projections.values()) == {2},
         "profile did not capture two complete projection inventories",
     )

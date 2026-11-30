@@ -130,8 +130,8 @@ def test_actual_ge_boundary_and_unrelated_nodes(tmp_path):
         split_model(m, abi, vocab=8)
 
 
-def make_split_plan(folder, *, context=True):
-    base, with_context = fake_plan(folder)
+def make_split_plan(folder, *, context=True, capacity=256):
+    base, with_context = fake_plan(folder, capacity)
     plan = with_context if context else base
     old_om = folder / "target_prefill.om"
     abi = {"inputs": [], "outputs": []}

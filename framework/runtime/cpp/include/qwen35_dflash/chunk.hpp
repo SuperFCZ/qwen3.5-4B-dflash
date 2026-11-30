@@ -47,6 +47,7 @@ class ChunkExecutor : public GraphExecutor {
   virtual bool has_context_only_prefill() const { return false; }
   virtual bool has_separate_prefill_head() const { return false; }
   virtual bool has_target_prefill128() const { return false; }
+  virtual bool has_target_prefill256() const { return false; }
   std::size_t draft_width() const noexcept override { return 15; }
   const GraphOutputs& Execute(const std::vector<std::int64_t>&,
                               std::int64_t) override;
@@ -103,6 +104,7 @@ class AclChunkExecutor final : public ChunkExecutor {
   bool has_context_only_prefill() const override;
   bool has_separate_prefill_head() const override;
   bool has_target_prefill128() const override;
+  bool has_target_prefill256() const override;
   std::int64_t vocabulary_size() const noexcept override;
   void Reset(std::int64_t) override;
   void Abort() noexcept override;

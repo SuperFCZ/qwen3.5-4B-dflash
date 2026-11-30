@@ -65,11 +65,11 @@ def test_full_cache_and_next_proposal(tmp_path):
         states = new
 
 
-def fake_plan(folder):
+def fake_plan(folder, capacity=256):
     feature = ("features", "float16", [1, 64, 32])
     start = ("start_position", "int64", [1])
     valid = ("valid_rows", "int16", [1])
-    dstate = [(s, "float16", [1, 1, 320, 16]) for s in STATES]
+    dstate = [(s, "float16", [1, 1, capacity + 64, 16]) for s in STATES]
     tstate = ("t0_recurrent", "float32", [1, 1, 1, 1])
     values = {
         "target_prefill": (
@@ -104,7 +104,7 @@ def fake_plan(folder):
         p.write_text("\n".join(["FAKE_CHUNK " + role, *ports(sig), ""]))
         return p
 
-    lines = ["qwen35-dflash-chunk-v4", "capacity 256 64", "draft_prefill_policy static_draft16_64_oms"]
+    lines = ["qwen35-dflash-chunk-v4", f"capacity {capacity} 64", "draft_prefill_policy static_draft16_64_oms"]
     for role, (ins, outs) in values.items():
         first = [("features", "float16", [1, 16, 32]), *ins[1:]] if role == "draft" else ins
         file = model(role, role, (first, outs))

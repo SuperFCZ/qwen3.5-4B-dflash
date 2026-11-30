@@ -434,8 +434,13 @@ std::string ProfileChunk(AclChunkExecutor& executor,
     const bool wide = stage == "prefill" && executor.has_target_prefill128();
     if (wide) {
       expected_calls.clear();
-      if (expected / 2) expected_calls["target_prefill128"] = expected / 2;
-      if (expected % 2) expected_calls[graph] = 1;
+      auto pages = expected;
+      if (executor.has_target_prefill256()) {
+        if (pages / 4) expected_calls["target_prefill256"] = pages / 4;
+        pages %= 4;
+      }
+      if (pages / 2) expected_calls["target_prefill128"] = pages / 2;
+      if (pages % 2) expected_calls[graph] = 1;
     }
     const bool split_prefill = stage == "prefill" && executor.has_separate_prefill_head();
     if (split_prefill) expected_calls["target_prefill_head"] = 1;
@@ -464,7 +469,7 @@ std::string ProfileChunk(AclChunkExecutor& executor,
       report << Quote(item.first) << ':' << item.second;
       comma = true;
     }
-    report << "},\"stage_scope\":" << Quote(wide ? "one complete Target Prefill with 128/64-row dispatch and final Head" : Scope(stage))
+    report << "},\"stage_scope\":" << Quote(wide ? "one complete Target Prefill with wide-page dispatch and final Head" : Scope(stage))
            << ",\"warmup_iterations\":" << p.warmup
            << ",\"proposal_count\":" << ((stage == "draft" || stage == "verify") ? proposal_count : 0)
            << ",\"warmup_output_match\":" << (p.warmup ? "true" : "null")

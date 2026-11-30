@@ -83,6 +83,7 @@ def timings(report, prompt, plan, *, context):
     mode = report["dflash"]
     split = report["abi"].get("split_target_prefill_head", False)
     wide = report["abi"].get("target_prefill128", False)
+    quad = report["abi"].get("target_prefill256", False)
     require(
         report["status"] in ("PASS", "PASS_WITH_OBSERVATIONS")
         and report["cpu_fallback"] is False
@@ -99,7 +100,8 @@ def timings(report, prompt, plan, *, context):
         and bool(report["abi"].get("context_only_prefill")) == context
         and type(split) is bool
         and type(wide) is bool and (not wide or (context and split))
-        and report["abi"]["om_count"] == 4 + int(context) + int(split) + int(wide)
+        and type(quad) is bool and (not quad or wide)
+        and report["abi"]["om_count"] == 4 + int(context) + int(split) + int(wide) + int(quad)
         and len(mode["measurements"]) == 3,
         "generation protocol changed for " + prompt["id"],
     )
@@ -115,11 +117,14 @@ def timings(report, prompt, plan, *, context):
         # Only the first proposal can consume more than 16 committed rows.
         first_is_c64 = len(prompt["tokens"]) - 64 * n > 16
         pairs = t.get("target_prefill128", [])
+        quads = t.get("target_prefill256", [])
         singles = t.get("target_prefill", [])
-        body = [*pairs, *singles] if wide else singles
+        body = [*quads, *pairs, *singles] if wide else singles
         head = t.get("target_prefill_head", [])
         require(
-            len(pairs) == (chunks // 2 if wide else 0) and len(singles) + 2 * len(pairs) == chunks
+            len(quads) == (chunks // 4 if quad else 0)
+            and len(pairs) == ((chunks - 4 * len(quads)) // 2 if wide else 0)
+            and len(singles) + 2 * len(pairs) + 4 * len(quads) == chunks
             and len(head) == ((1 if context else chunks) if split else 0)
             and len(preparation) == n
             and len(proposals) == len(verify) == sum(bool(r["proposed_token_ids"]) for r in m["rounds"])
@@ -146,6 +151,7 @@ def timings(report, prompt, plan, *, context):
                 prefill_head=list(head),
                 prefill_m64=list(singles),
                 prefill_m128=list(pairs),
+                prefill_m256=list(quads),
                 verify=verify,
                 tokens=len(m["generated_token_ids"]),
                 accepted=m["counters"]["accepted_draft_tokens"],

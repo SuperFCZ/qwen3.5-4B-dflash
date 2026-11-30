@@ -387,7 +387,8 @@ def test_reference_side_effects_protect_unrelated_pages(tmp_path):
     ]
 
 
-def test_second_kv_write_follows_first_attention_read():
+@pytest.mark.parametrize("pages", [2, 4])
+def test_second_kv_write_follows_first_attention_read(pages):
     m, abi, layers, panels = fixture()
     g = m.graph[0]
     net = g.op[-1]
@@ -423,12 +424,14 @@ def test_second_kv_write_follows_first_attention_read():
     )
     g.op.add().CopyFrom(att)
     net.input.append("attention:-1")
-    widen(m, abi, layers, panels)
+    widen(m, abi, layers, panels, pages=pages)
     nodes = {n.name: n for n in g.op}
+    prefixes = ["", "pf_next_", "pf_page2_", "pf_page3_"][:pages]
     for name in ("key_write", "value_write"):
-        assert list(nodes["pf_next_" + name].input) == [name + ":0", "attention:-1"]
-        assert "pf_next_" + name + ":0" in nodes["NetOutput"].input
-    assert list(nodes["NetOutput"].input[-2:]) == ["attention:-1", "pf_next_attention:-1"]
+        for prev, cur in zip(prefixes[:-1], prefixes[1:], strict=True):
+            assert list(nodes[cur + name].input) == [prev + name + ":0", prev + "attention:-1"]
+        assert prefixes[-1] + name + ":0" in nodes["NetOutput"].input
+    assert list(nodes["NetOutput"].input[-pages:]) == [p + "attention:-1" for p in prefixes]
 
 
 def test_prefill_latency_includes_head_and_both_draft_pages(tmp_path):
