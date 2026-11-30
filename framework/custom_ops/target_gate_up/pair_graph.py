@@ -92,21 +92,11 @@ def tensor_node(cls, name, kind, ports, outputs):
     return n
 
 
-def subgraph(source, abi, output_edges, extra, rewires, new_inputs, name):
-    """Slice by port, preserve control edges, and renumber only the retained public Data inputs."""
-    (graph,) = source.graph
-    data = sorted((v for v in graph.op if v.type in ("Data", "RefData")), key=lambda v: v.attr["index"].i)
-    public = {n.name: s for n, s in zip(data, abi["inputs"], strict=True)}
-    public.update(new_inputs)
-    table = {n.name: n for n in [*graph.op, *extra] if n.type != "NetOutput"}
-
-    def edge(e):
-        return rewires.get(e, e)
-
+def dependency_order(table, roots, rewires):
+    """Visit dependencies before each root, including GE control edges, without recursion."""
     ordered, done, pending = [], set(), set()
-    # Iterative postorder also works for full-depth Target graphs.
-    for root, _ in output_edges:
-        stack = [(node_name(edge(root)), False)]
+    for root in roots:
+        stack = [(root, False)]
         while stack:
             k, finish = stack.pop()
             if k in done:
@@ -119,10 +109,26 @@ def subgraph(source, abi, output_edges, extra, rewires, new_inputs, name):
             require(k not in pending and k in table, "invalid edge at " + k)
             pending.add(k)
             stack.append((k, True))
-            stack.extend((node_name(edge(v)), False) for v in reversed(table[k].input) if v)
+            stack.extend((node_name(rewires.get(v, v)), False) for v in reversed(table[k].input) if v)
+    return ordered
+
+
+def subgraph(source, abi, output_edges, extra, rewires, new_inputs, name):
+    """Slice by port, preserve control edges, and renumber only the retained public Data inputs."""
+    (graph,) = source.graph
+    data = sorted((v for v in graph.op if v.type in ("Data", "RefData")), key=lambda v: v.attr["index"].i)
+    public = {n.name: s for n, s in zip(data, abi["inputs"], strict=True)}
+    public.update(new_inputs)
+    table = {n.name: n for n in [*graph.op, *extra] if n.type != "NetOutput"}
+
+    def edge(e):
+        return rewires.get(e, e)
+
+    ordered = dependency_order(table, (node_name(edge(e)) for e, _ in output_edges), rewires)
     msg = type(source)(name=name, version=source.version, custom_version=source.custom_version)
     g = msg.graph.add(name=name)
-    used = [k for k in public if k in done]
+    used_names = set(ordered)
+    used = [k for k in public if k in used_names]
     for k in used:
         g.input.append(k + ":0")
     for i, k in enumerate(ordered):
