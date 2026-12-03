@@ -24,6 +24,12 @@ struct aclmdlDataset {
 };
 
 struct aclmdlDesc { std::uint32_t id = 0; };
+struct aclmdlConfigHandle {
+  std::string path;
+  std::size_t type = 0, bytes = 0;
+  void* work = nullptr;
+  std::map<std::string, std::pair<void*,std::size_t>> external;
+};
 
 namespace {
 
@@ -43,6 +49,8 @@ struct FixtureModel {
   void* weights = nullptr;
   std::size_t workspace_size = 0;
   bool dynamic_context = false;
+  std::map<std::string, std::size_t> stored_weights;
+  std::map<std::string, std::pair<void*,std::size_t>> external;
 };
 std::map<std::uint32_t, FixtureModel> fixtures;
 std::uint32_t next_id = 1;
@@ -91,6 +99,9 @@ void* AllocationOwner(void* payload, std::size_t bytes) {
 aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, aclmdlDataset* output) {
   LogIo("execute", input, output, model.role);
   if (input->buffers.size() != model.inputs.size() || output->buffers.size() != model.outputs.size()) return 21;
+  for (const auto& [name, binding] : model.external) {
+    if (!AllocationOwner(binding.first, binding.second)) return 64;
+  }
   const char* failure = std::getenv("QWEN35_FAKE_FAIL_GRAPH");
   if (failure && model.role == failure) return 22;
   std::map<std::string, aclDataBuffer*> in, out;
@@ -281,8 +292,9 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
       if (*static_cast<std::uint16_t*>(item.second->data) != start) return 27;
       std::memcpy(result->data, item.second->data, result->size);
       *static_cast<std::uint16_t*>(result->data) = static_cast<std::uint16_t>(start + committed);
-      if (model.role == "target_prefill" && (variation == "prefill_ref_update" ||
-          (variation == "prefill_body_ref_only" && out.count("prefill_head_input"))))
+      if ((model.role == "target_prefill" && (variation == "prefill_ref_update" ||
+           (variation == "prefill_body_ref_only" && out.count("prefill_head_input")))) ||
+          ((gear == 256 || gear == 512) && variation == "wide_prefill_ref_update"))
         std::memcpy(item.second->data, result->data, result->size);
     }
   }
@@ -477,6 +489,9 @@ aclError aclrtGetMemInfo(aclrtMemAttr attr, std::size_t* free, std::size_t* tota
   } else {
     *total = 24ULL * 1024 * 1024 * 1024;
     *free = *total - fixtures.size() * 1024 * 1024;
+    for (const auto& item : fixtures)
+      for (const auto& [name, bytes] : item.second.stored_weights)
+        if (!item.second.external.count(name)) *free -= bytes;
     for (const auto& allocation : device_allocations) *free -= allocation.second;
   }
   return ACL_SUCCESS;
@@ -531,6 +546,12 @@ aclError aclmdlLoadFromFile(const char* path, std::uint32_t* model_id) {
       file >> a >> b;
       model.dynamic_context = model.role == "draft" && a == 16 && b == 64;
     }
+    if (word == "WEIGHT") {
+      std::string name;
+      std::size_t bytes;
+      if (!(file >> name >> bytes)) return 65;
+      model.stored_weights[name] = bytes;
+    }
   }
   if (model.role == "draft") {
     const char* fault = std::getenv("QWEN35_FAKE_CHUNK_IO_FAULT");
@@ -583,6 +604,31 @@ aclError aclmdlLoadFromFileWithMem(const char* path, std::uint32_t* model_id,
   return ACL_SUCCESS;
 }
 
+aclmdlConfigHandle* aclmdlCreateConfigHandle() { return new (std::nothrow) aclmdlConfigHandle(); }
+aclError aclmdlDestroyConfigHandle(aclmdlConfigHandle* cfg) { delete cfg; return ACL_SUCCESS; }
+aclError aclmdlSetConfigOpt(aclmdlConfigHandle* cfg, aclmdlConfigAttr attr, const void* value, std::size_t n) {
+  if (!cfg || !value) return 60;
+  if (attr==ACL_MDL_LOAD_TYPE_SIZET && n==sizeof(std::size_t)) cfg->type=*static_cast<const std::size_t*>(value);
+  else if (attr==ACL_MDL_PATH_PTR && n==sizeof(const char*)) cfg->path=*static_cast<const char* const*>(value);
+  else if (attr==ACL_MDL_WORKSPACE_ADDR_PTR && n==sizeof(void*)) cfg->work=*static_cast<void* const*>(value);
+  else if (attr==ACL_MDL_WORKSPACE_SIZET && n==sizeof(std::size_t)) cfg->bytes=*static_cast<const std::size_t*>(value);
+  else return 60;
+  return ACL_SUCCESS;
+}
+aclError aclmdlSetExternalWeightAddress(aclmdlConfigHandle* cfg, const char* name, void* addr, std::size_t n) {
+  if (!name || !*name || !n || n%32 || !AllocationOwner(addr,n) || cfg->external.count(name)) return 61;
+  cfg->external[name] = {addr,n};
+  return ACL_SUCCESS;
+}
+aclError aclmdlLoadWithConfig(const aclmdlConfigHandle* cfg, std::uint32_t* id) {
+  if (cfg->type!=ACL_MDL_LOAD_FROM_FILE_WITH_MEM) return 62;
+  auto rc = aclmdlLoadFromFileWithMem(cfg->path.c_str(), id, cfg->work, cfg->bytes, nullptr, 0);
+  if (rc==ACL_SUCCESS)
+    for (const auto& [name, binding] : cfg->external)
+      if (fixtures.at(*id).stored_weights.count(name)) fixtures.at(*id).external[name] = binding;
+  return rc;
+}
+
 aclError aclmdlUnload(std::uint32_t id) {
   if (FailCleanup("aclmdlUnload")) return 38;
   fixtures.erase(id);
@@ -603,6 +649,10 @@ aclError aclmdlDestroyDesc(aclmdlDesc* description) {
 }
 
 aclError aclmdlGetDesc(aclmdlDesc* desc, std::uint32_t id) { desc->id = id; return ACL_SUCCESS; }
+const char* aclmdlGetInputNameByIndex(const aclmdlDesc* desc, std::size_t idx) {
+  const auto& in = fixtures.at(desc->id).inputs;
+  return idx < in.size() ? in[idx].name.c_str() : nullptr;
+}
 aclError aclmdlGetInputIndexByName(const aclmdlDesc* desc, const char* name, std::size_t* index) {
   const auto& inputs = fixtures.at(desc->id).inputs;
   for (std::size_t i = 0; i < inputs.size(); ++i)

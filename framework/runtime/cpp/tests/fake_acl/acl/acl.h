@@ -9,6 +9,18 @@ extern "C" {
 
 typedef int aclError;
 static const aclError ACL_SUCCESS = 0;
+static const aclError ACL_ERROR_INVALID_PARAM = 100000;
+#define ACL_MDL_LOAD_FROM_FILE_WITH_MEM 2
+typedef enum aclmdlConfigAttr {
+  ACL_MDL_LOAD_TYPE_SIZET = 1, ACL_MDL_PATH_PTR = 2,
+  ACL_MDL_WORKSPACE_ADDR_PTR = 7, ACL_MDL_WORKSPACE_SIZET = 8,
+} aclmdlConfigAttr;
+typedef struct aclmdlConfigHandle aclmdlConfigHandle;
+aclmdlConfigHandle* aclmdlCreateConfigHandle();
+aclError aclmdlDestroyConfigHandle(aclmdlConfigHandle*);
+aclError aclmdlSetConfigOpt(aclmdlConfigHandle*, aclmdlConfigAttr, const void*, std::size_t);
+aclError aclmdlSetExternalWeightAddress(aclmdlConfigHandle*, const char*, void*, std::size_t);
+aclError aclmdlLoadWithConfig(const aclmdlConfigHandle*, std::uint32_t*);
 #define ACL_DYNAMIC_TENSOR_NAME "ascend_mbatch_shape_data"
 
 typedef enum aclDataType {
@@ -101,6 +113,7 @@ aclmdlDesc* aclmdlCreateDesc();
 aclError aclmdlDestroyDesc(aclmdlDesc* description);
 aclError aclmdlGetDesc(aclmdlDesc* description, std::uint32_t model_id);
 aclError aclmdlGetInputIndexByName(const aclmdlDesc*, const char*, std::size_t*);
+const char* aclmdlGetInputNameByIndex(const aclmdlDesc*, std::size_t);
 aclError aclmdlGetInputDynamicGearCount(const aclmdlDesc*, std::size_t, std::size_t*);
 aclError aclmdlGetInputDynamicDims(const aclmdlDesc*, std::size_t, aclmdlIODims*, std::size_t);
 aclError aclmdlSetInputDynamicDims(std::uint32_t, aclmdlDataset*, std::size_t, const aclmdlIODims*);
