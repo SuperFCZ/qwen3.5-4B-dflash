@@ -25,7 +25,7 @@ def input_files(folder, abi):
     return out
 
 
-def archived(folder, abi):
+def archived(folder, abi, *, timed=False):
     case = folder / "case"
     row = c.read(case / "execution.json")
     require(
@@ -34,7 +34,8 @@ def archived(folder, abi):
         and not row["cpu_fallback"]
         and row["repeat"]
         and row["guards"]
-        and row["timing"]["repetitions"] == 0
+        and row["timing"]["repetitions"] == (10 if timed else 0)
+        and (not timed or row["timing"]["warmup"] == 3)
         and row["allocation"]["io"] == "normal"
         and row["allocation"]["workspace"] == "huge-first",
         "expected the checked two-call receiver sample in " + str(folder),

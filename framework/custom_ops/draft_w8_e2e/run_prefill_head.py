@@ -141,12 +141,14 @@ def write_plan(d, old_plan, original, parts):
     return c.identity(path)
 
 
-def capture(folder, exe, model, files, env, *, workspace=0, profiler=None):
+def capture(folder, exe, model, files, env, *, workspace=0, profiler=None, timed=False):
     abi = model["abi"]
     app = folder / "case"
     require(set(files) == {v["name"] for v in abi["inputs"]}, "missing reference input")
     prepare_case(app, abi, {"files": files}, None)
-    args = [exe, "0", c.verify(model["om"]), app, app / "inputs", str(workspace), "huge-first", "normal", "--capture"]
+    require(not (timed and profiler), "guarded wall timing must run outside msprof")
+    args = [exe, "0", c.verify(model["om"]), app, app / "inputs", str(workspace), "huge-first", "normal",
+            "--timed-capture" if timed else "--capture"]
     if profiler:
         args = [profiler["alias"], *profiler["flags"], "--output=" + str(folder / "profiler"), *args]
     command(args, folder / "capture.log", env, folder)
@@ -164,7 +166,8 @@ def capture(folder, exe, model, files, env, *, workspace=0, profiler=None):
         and len(changed) == len(set(changed))
         and set(changed) <= states
         and e["readonly"] is (not changed)
-        and e["timing"]["repetitions"] == 0
+        and e["timing"]["repetitions"] == (10 if timed else 0)
+        and (not timed or (e["timing"]["warmup"] == 3 and len(e["timing"]["execute_sync"]["samples_ms"]) == 10))
         and (not workspace or e["allocation"]["workspace_bytes"] == workspace),
         "invalid two-poison device capture",
     )

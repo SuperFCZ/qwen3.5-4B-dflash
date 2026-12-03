@@ -646,10 +646,11 @@ void WriteReport(
   const bool split_head = chunk && chunk->has_separate_prefill_head();
   const bool prefill128 = chunk && chunk->has_target_prefill128();
   const bool prefill256 = chunk && chunk->has_target_prefill256();
+  const bool prefill512 = chunk && chunk->has_target_prefill512();
   std::size_t max_resident = 1;
   if (chunk) {
     max_resident = (arguments.low_memory || arguments.mode == "dflash" ? 3 : 4)
-        + context_prefill + split_head + prefill128 + prefill256
+        + context_prefill + split_head + prefill128 + prefill256 + prefill512
         + (chunk->draft_prefill_policy() == "static_draft16_64_oms");
     if (prefill128 && arguments.mode == "dflash") max_resident = chunk->resident_om_count();
   }
@@ -672,7 +673,7 @@ void WriteReport(
   if (arguments.model_kind == "chunk") {
     output << "\"abi\":{\"id\":\""
            << JsonEscape(dynamic_cast<const qwen35::dflash::ChunkExecutor&>(executor).abi_id())
-           << "\",\"graph_count\":" << (4 + context_prefill + split_head + prefill128 + prefill256) << ",\"draft_context_rows\":16"
+           << "\",\"graph_count\":" << (4 + context_prefill + split_head + prefill128 + prefill256 + prefill512) << ",\"draft_context_rows\":16"
            << ",\"draft_context_gears\":[16,64],\"draft_prefill_policy\":\""
            << JsonEscape(dynamic_cast<const qwen35::dflash::ChunkExecutor&>(executor).draft_prefill_policy())
            << "\",\"om_count\":" << chunk->om_count()
@@ -680,6 +681,7 @@ void WriteReport(
            << (split_head ? ",\"split_target_prefill_head\":true" : "")
            << (prefill128 ? ",\"target_prefill128\":true" : "")
            << (prefill256 ? ",\"target_prefill256\":true" : "")
+           << (prefill512 ? ",\"target_prefill512\":true" : "")
            << ",\"sequence_length\":";
   } else {
     output << "\"abi\":{\"input_names\":[\"input_ids\",\"attention_mask\"],"

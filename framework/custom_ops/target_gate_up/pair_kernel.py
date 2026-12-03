@@ -82,7 +82,7 @@ def pack(folder, weights, layouts, width):
     return c.identity(dest)
 
 
-def custom_nodes(cls, branch, rows, packed_file, variant, prefix="pair"):
+def custom_nodes(cls, branch, rows, packed_file, variant, prefix="pair", *, activation_tile=None):
     width, packed_a, prefetch = VARIANTS[variant]
     nodes = []
 
@@ -107,22 +107,27 @@ def custom_nodes(cls, branch, rows, packed_file, variant, prefix="pair"):
     x = gate["dq"] + ":0"
     xshape = [1, rows, K]
     if packed_a:
-        dims = const("dims", [rows, K // 32, 32])
         shape = [rows, K // 32, 32]
+        order = [1, 0, 2]
+        if activation_tile is not None:
+            require(activation_tile > 0 and rows % activation_tile == 0, "invalid activation row tile")
+            shape = [rows // activation_tile, activation_tile, K // 32, 32]
+            order = [0, 2, 1, 3]
+        dims = const("dims", shape)
         view = tensor_node(
             cls,
             prefix + "_rows",
             "Reshape",
-            [(x, "x", 3, xshape), (dims, "shape", 7, [3])],
+            [(x, "x", 3, xshape), (dims, "shape", 7, [len(shape)])],
             [("y", 3, shape)],
         )
-        perm = const("permutation", [1, 0, 2])
-        xshape = [K // 32, rows, 32]
+        perm = const("permutation", order)
+        xshape = [shape[i] for i in order]
         trans = tensor_node(
             cls,
             prefix + "_pack_a",
             "Transpose",
-            [(view.name + ":0", "x", 3, shape), (perm, "perm", 7, [3])],
+            [(view.name + ":0", "x", 3, shape), (perm, "perm", 7, [len(order)])],
             [("y", 3, xshape)],
         )
         nodes.extend([view, trans])

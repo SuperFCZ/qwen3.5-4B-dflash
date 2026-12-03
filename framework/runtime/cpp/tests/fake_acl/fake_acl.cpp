@@ -147,7 +147,10 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
     log << "[\"" << model.role << "\"," << (active && std::filesystem::exists(active) ? "true" : "false")
         << ',' << start << ',' << valid << "]\n";
   }
-  const int gear = model.role == "target_prefill256" ? 256 : model.role == "target_prefill128" ? 128 : 64;
+  int gear = 64;
+  if (model.role == "target_prefill512") gear = 512;
+  else if (model.role == "target_prefill256") gear = 256;
+  else if (model.role == "target_prefill128") gear = 128;
   if (start < 0 || valid < 0 || (valid == 0 && model.role != "draft") ||
       valid > gear || (gear > 64 && (valid <= gear - 64 || start % 64))) return 23;
   std::size_t committed = static_cast<std::size_t>(valid);

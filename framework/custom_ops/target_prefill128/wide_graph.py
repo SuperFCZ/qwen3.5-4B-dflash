@@ -27,7 +27,19 @@ from pair_kernel import custom_nodes
 SECOND = "features_next64"
 PAGE = 64
 QUAD = "TargetGateUpQuad"
-FEATURE_PAGES = ("features", SECOND, "features_next128", "features_next192")
+STREAM = "TargetGateUpStream"
+FEATURE_PAGES = ("features", *(f"features_next{page * PAGE}" for page in range(1, 8)))
+
+
+def gate_nodes(cls, branch, rows, panel, name):
+    nodes, output = custom_nodes(
+        cls, branch, rows, panel, "pack128", name, activation_tile=128 if rows == 512 else None
+    )
+    if rows in (256, 512):
+        nodes[-1].type = QUAD if rows == 256 else STREAM
+        del nodes[-1].attr["cube_dequant"]
+        del nodes[-1].attr["prefetch_b"]
+    return nodes, output
 
 
 class Builder:
@@ -112,7 +124,7 @@ def widen(model, abi, layers, panels, *, wide_gate=True, pages=2):
         and abi["outputs"][1]["shape"][:2] == [1, PAGE],
         "expected M64 source",
     )
-    require(pages in (2, 4), "expected two or four native pages")
+    require(pages in (2, 4, 8), "unsupported number of native Prefill pages")
     b = Builder(type(net), pages)
     rows = b.rows
     shared = {n.name for n in g.op if n.type in ("Const", "FileConstant", "Data", "RefData")}
@@ -270,7 +282,7 @@ def widen(model, abi, layers, panels, *, wide_gate=True, pages=2):
             nd_desc(v.output_desc[0], v.output_desc[0].name, 2, [1, rows, width])
             b.add(v)
             publish(n.name, v.name, [width])
-        elif n.type == OP and (wide_gate or pages == 4):
+        elif n.type == OP and (wide_gate or pages >= 4):
             i = by_name[n.name]
             valid_scale = src[node_name(n.input[2])]
             dq = node_name(valid_scale.input[0])
@@ -288,43 +300,45 @@ def widen(model, abi, layers, panels, *, wide_gate=True, pages=2):
                 "up": dict(scale=node_name(n.input[4])),
             }
             stem = b.prefix + "mlp_" + i
-            if pages == 4 and not wide_gate:
+            if pages >= 4 and not wide_gate:
+                half_rows = rows // 2
+                half_pages = pages // 2
                 halves = []
                 for h in range(2):
-                    xh = b.slice_rows(stem + f"_quant_h{h}", q + ":0", 3, [1, rows, 2560], 1, 128 * h, 128)
-                    sh = b.slice_rows(stem + f"_scale_h{h}", sc + ":0", 1, [rows], 0, 128 * h, 128)
-                    part = dict(branch, gate=dict(branch["gate"], dq=node_name(xh), rows=node_name(sh)))
-                    nodes, op = custom_nodes(
-                        type(net), part, 128, panels[i]["path"], "pack128", stem + f"_h{h}"
+                    xh = b.slice_rows(
+                        stem + f"_quant_h{h}", q + ":0", 3, [1, rows, 2560], 1, half_rows * h, half_rows
                     )
+                    sh = b.slice_rows(stem + f"_scale_h{h}", sc + ":0", 1, [rows], 0, half_rows * h, half_rows)
+                    part = dict(branch, gate=dict(branch["gate"], dq=node_name(xh), rows=node_name(sh)))
+                    nodes, op = gate_nodes(type(net), part, half_rows, panels[i]["path"], stem + f"_h{h}")
+                    if h:
+                        # Both subgraphs read one embedded copy of these weights.
+                        nodes[-1].input[1] = b.nodes[halves[0]].input[1]
+                        nodes = [v for v in nodes if v.type != "FileConstant"]
                     for v in nodes:
                         b.add(v)
                     halves.append(op)
                 for port in (0, 1):
                     old_edge = f"{n.name}:{port}"
                     wide_values[old_edge] = (
-                        b.join(stem + f"_join{port}", [f"{h}:{port}" for h in halves], 2, 128, 9216),
+                        b.join(stem + f"_join{port}", [f"{h}:{port}" for h in halves], 2, half_rows, 9216),
                         2,
                         9216,
                     )
                     for page in range(pages):
-                        half = halves[page // 2]
+                        half = halves[page // half_pages]
                         rewires[page_edge(old_edge, page)] = b.slice_rows(
                             stem + f"_y{port}p{page}",
                             f"{half}:{port}",
                             2,
-                            [1, 128, 9216],
+                            [1, half_rows, 9216],
                             1,
-                            (page % 2) * PAGE,
+                            (page % half_pages) * PAGE,
                             PAGE,
                         )
                         rewires[page_edge(n.name + ":-1", page)] = half + ":-1"
             else:
-                nodes, op = custom_nodes(type(net), branch, rows, panels[i]["path"], "pack128", stem)
-                if pages == 4:
-                    nodes[-1].type = QUAD
-                    del nodes[-1].attr["cube_dequant"]
-                    del nodes[-1].attr["prefetch_b"]
+                nodes, op = gate_nodes(type(net), branch, rows, panels[i]["path"], stem)
                 for v in nodes:
                     b.add(v)
                 publish(n.name, op, [9216, 9216])
@@ -362,7 +376,7 @@ def widen(model, abi, layers, panels, *, wide_gate=True, pages=2):
 
 def export(folder, desc, source, panels, *, wide_gate=True, pages=2):
     model = load_model(desc, source["air"])
-    if wide_gate or pages == 4:
+    if wide_gate or pages >= 4:
         table = {n.name: n for n in model.graph[0].op}
         records = {v["path"]: v for v in source["payloads"]}
         for i, layer in source["layers"].items():
@@ -380,7 +394,8 @@ def export(folder, desc, source, panels, *, wide_gate=True, pages=2):
     abi, counts = widen(model, source["abi"], source["layers"], panels, wide_gate=wide_gate, pages=pages)
     require(
         counts[MM] == 184
-        and counts.get(QUAD if pages == 4 and wide_gate else OP, 0) == (32 if wide_gate else 64)
+        and counts.get({2: OP, 4: QUAD, 8: STREAM}.get(pages if wide_gate else pages // 2, OP), 0)
+        == (32 if wide_gate else 64)
         and counts["CacheUpdate"] == 16 * pages
         and counts["ChunkGatedDeltaRule"] == 24 * pages
         and counts["AdnFusedInferAttention"] == 8 * pages,
@@ -392,7 +407,7 @@ def export(folder, desc, source, panels, *, wide_gate=True, pages=2):
     path.write_bytes(model.SerializeToString(deterministic=True))
     print(
         f"Target {pages * PAGE}-row AIR:",
-        {k: counts.get(k, 0) for k in (DQ, MM, OP, QUAD, "CacheUpdate", "ChunkGatedDeltaRule")},
+        {k: counts.get(k, 0) for k in (DQ, MM, OP, QUAD, STREAM, "CacheUpdate", "ChunkGatedDeltaRule")},
         flush=True,
     )
     return dict(air=c.identity(path), abi=abi, payloads=[payloads[f] for f in sorted(used)], counts=counts)

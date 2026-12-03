@@ -387,7 +387,7 @@ def test_reference_side_effects_protect_unrelated_pages(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("pages", [2, 4])
+@pytest.mark.parametrize("pages", [2, 4, 8])
 def test_second_kv_write_follows_first_attention_read(pages):
     m, abi, layers, panels = fixture()
     g = m.graph[0]
@@ -426,7 +426,7 @@ def test_second_kv_write_follows_first_attention_read(pages):
     net.input.append("attention:-1")
     widen(m, abi, layers, panels, pages=pages)
     nodes = {n.name: n for n in g.op}
-    prefixes = ["", "pf_next_", "pf_page2_", "pf_page3_"][:pages]
+    prefixes = ["", "pf_next_", *(f"pf_page{i}_" for i in range(2, pages))]
     for name in ("key_write", "value_write"):
         for prev, cur in zip(prefixes[:-1], prefixes[1:], strict=True):
             assert list(nodes[cur + name].input) == [prev + name + ":0", prev + "attention:-1"]

@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unistd.h>
@@ -16,6 +18,9 @@
 
 namespace qwen35::dflash {
 namespace {
+struct PrefillGear { std::size_t pages; const char* role; };
+constexpr PrefillGear kPrefillGears[] = {
+    {8, "target_prefill512"}, {4, "target_prefill256"}, {2, "target_prefill128"}, {1, "target_prefill"}};
 void Check(aclError code, const char* op) {
   if (code != ACL_SUCCESS)
     throw std::runtime_error(std::string(op) +
@@ -357,16 +362,15 @@ class AclChunkExecutor::Impl {
         device_id(device), share_workspace(share_workspace), workspace_pages(pages) {
     Require(device >= 0, "negative device ID");
     if (!batch_lengths.empty() && plan.graphs.count("target_prefill128")) {
-      const bool has_quad = plan.graphs.count("target_prefill256") != 0;
-      need_single_page = need_paired_pages = need_quad_pages = false;
+      for (const auto& gear : kPrefillGears) unused_prefills.insert(gear.role);
       for (auto length : batch_lengths) {
         auto pages = (length + 63) / 64;
-        if (has_quad) {
-          need_quad_pages |= pages >= 4;
-          pages %= 4;
+        for (const auto& gear : kPrefillGears) {
+          if (pages >= gear.pages && plan.graphs.count(gear.role)) {
+            unused_prefills.erase(gear.role);
+            pages %= gear.pages;
+          }
         }
-        need_paired_pages |= pages >= 2;
-        need_single_page |= pages % 2 != 0;
       }
     }
     std::cerr << "[chunk-runtime] verify_gdr="
@@ -398,9 +402,7 @@ class AclChunkExecutor::Impl {
       if (mode == "ordinary" &&
           (item.first == "target_verify" || item.first == "draft" || item.first == "draft_context64"))
         continue;
-      if ((item.first == "target_prefill" && !need_single_page) ||
-          (item.first == "target_prefill128" && !need_paired_pages) ||
-          (item.first == "target_prefill256" && !need_quad_pages)) continue;
+      if (unused_prefills.count(item.first)) continue;
       expanded.push_back(item.second);
       if (!item.second.static_model64.empty()) {
         auto alternate = item.second;
@@ -546,8 +548,8 @@ class AclChunkExecutor::Impl {
     cleanup.allocated_device_bytes += buffer->bytes;
     // Discard outputs have private graph-scoped device allocations. No host
     // allocation means Call queues neither H2D nor D2H for them.
-    if (!State(spec.name) && spec.name != "features" && spec.name != "features_next64" &&
-        spec.name != "features_next128" && spec.name != "features_next192" && spec.name != "prefill_head_input" &&
+    const bool feature_page = graph.rfind("target_prefill", 0) == 0 && spec.name.rfind("features_next", 0) == 0;
+    if (!State(spec.name) && spec.name != "features" && !feature_page && spec.name != "prefill_head_input" &&
         spec.name.rfind("draft_weight_", 0) != 0 &&
         !IsVerifyDiscardState(spec.name))
       Check(aclrtMallocHost(&buffer->host, buffer->bytes), "aclrtMallocHost");
@@ -795,15 +797,15 @@ class AclChunkExecutor::Impl {
     std::int64_t token = 0;
     const bool split_head = models.count("target_prefill_head") != 0;
     const bool cache_only = models.count("draft_context64") != 0;
-    const bool use_pairs = models.count("target_prefill128") != 0;
-    const bool use_quads = models.count("target_prefill256") != 0;
     for (std::size_t offset = 0; offset < ids.size();) {
       const auto remaining = ids.size() - offset;
-      std::size_t pages = 1;
-      if (use_quads && remaining > 192) pages = 4;
-      else if (use_pairs && remaining > 64) pages = 2;
+      auto selected = std::find_if(std::begin(kPrefillGears), std::end(kPrefillGears), [&](const auto& gear) {
+        return remaining > (gear.pages - 1) * 64 && models.count(gear.role);
+      });
+      Require(selected != std::end(kPrefillGears), "no resident Prefill graph for this request");
+      const auto pages = selected->pages;
       const auto rows = std::min(pages * 64, remaining);
-      const std::string body = pages == 1 ? "target_prefill" : "target_prefill" + std::to_string(pages * 64);
+      const std::string body = selected->role;
       Inputs(body,
              {ids.begin() + offset, ids.begin() + offset + rows});
       Call(body);
@@ -1295,7 +1297,7 @@ class AclChunkExecutor::Impl {
   int device_id;
   bool share_workspace;
   WorkspacePages workspace_pages;
-  bool need_single_page = true, need_paired_pages = true, need_quad_pages = true;
+  std::set<std::string> unused_prefills;
   bool initialized = false, device_set = false, invalid = true, cleaned = false;
   aclrtContext context = nullptr;
   aclrtStream stream = nullptr;
@@ -1351,6 +1353,7 @@ bool AclChunkExecutor::has_context_only_prefill() const { return impl_->plan.gra
 bool AclChunkExecutor::has_separate_prefill_head() const { return impl_->plan.graphs.count("target_prefill_head") != 0; }
 bool AclChunkExecutor::has_target_prefill128() const { return impl_->plan.graphs.count("target_prefill128") != 0; }
 bool AclChunkExecutor::has_target_prefill256() const { return impl_->plan.graphs.count("target_prefill256") != 0; }
+bool AclChunkExecutor::has_target_prefill512() const { return impl_->plan.graphs.count("target_prefill512") != 0; }
 std::size_t AclChunkExecutor::resident_om_count() const { return impl_->models.size(); }
 std::size_t AclChunkExecutor::om_count() const {
   return impl_->plan.graphs.size() + (impl_->plan.draft_policy == "static_draft16_64_oms");

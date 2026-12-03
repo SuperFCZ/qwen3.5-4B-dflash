@@ -19,7 +19,9 @@ def extend_plan(folder, base, model, rows=128):
     lines = c.verify(base).read_text().splitlines()
     role = f"target_prefill{rows}"
     require(
-        rows in (128, 256) and lines[-1] == "done" and not any(s.startswith(f"graph {role} ") for s in lines),
+        rows in (128, 256, 512)
+        and lines[-1] == "done"
+        and not any(s.startswith(f"graph {role} ") for s in lines),
         "wrong original plan",
     )
     om = model["om"]
@@ -48,15 +50,20 @@ def batch(folder, history, group):
 
 
 def residents(prompts, width=128):
-    pages = [(len(p["tokens"]) + 63) // 64 for p in prompts]
-    require(width in (128, 256), "unknown Prefill gear")
-    quads = width == 256 and any(n >= 4 for n in pages)
-    remaining = [n % 4 for n in pages] if width == 256 else pages
-    return 5 + int(any(n % 2 for n in remaining)) + int(any(n >= 2 for n in remaining)) + int(quads)
+    require(width in (128, 256, 512), "unknown Prefill gear")
+    used = set()
+    for prompt in prompts:
+        remaining = (len(prompt["tokens"]) + 63) // 64
+        for pages in (8, 4, 2, 1):
+            if pages * 64 <= width and remaining >= pages:
+                used.add(pages)
+                remaining %= pages
+    return 5 + len(used)
 
 
 def compare(folder, history, control, candidate, old_plan, plan, previous_groups, *, width=128):
-    require(width in (128, 256), "unknown Prefill gear")
+    require(width in (128, 256, 512), "unknown Prefill gear")
+    gears = (64, 128, 256, 512) if width == 512 else (64, 128, 256)
     reference = f"m{width // 2}"
     rows = {reference: [], "candidate": []}
     agreement = {}
@@ -90,7 +97,7 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
             )
             s["paired_pages_ms"] = stats(pairs)
             s["single_calls"] = sum(len(r["prefill_m64"]) for r in sample)
-            s["gear_calls"] = {str(m): sum(len(r[f"prefill_m{m}"]) for r in sample) for m in (64, 128, 256)}
+            s["gear_calls"] = {str(m): sum(len(r[f"prefill_m{m}"]) for r in sample) for m in gears}
             groups[group][k] = s
         a, b = groups[group].values()
         require(
@@ -120,7 +127,9 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
         print(
             f"{group} Generation tok/s {a['generation_tok_s']:.3f} -> {b['generation_tok_s']:.3f} "
             f"({100 * (b['generation_tok_s'] / a['generation_tok_s'] - 1):+.2f}%), "
-            f"M64/M128/M256 calls " + " -> ".join("/".join(map(str, v["gear_calls"].values())) for v in (a, b)),
+            + "/".join(f"M{m}" for m in gears)
+            + " calls "
+            + " -> ".join("/".join(map(str, v["gear_calls"].values())) for v in (a, b)),
             flush=True,
         )
         for phase in ("prefill", "decode", "total", "paired_pages_ms"):
@@ -165,8 +174,10 @@ def compare(folder, history, control, candidate, old_plan, plan, previous_groups
     )
 
 
-def profile_tasks(folder, case, runner, model, env, tool, workspace, label, expected, *, panel_op=OP):
-    sample = archived(case, model["abi"])
+def profile_tasks(
+    folder, case, runner, model, env, tool, workspace, label, expected, *, panel_op=OP, timed_reference=False
+):
+    sample = archived(case, model["abi"], timed=timed_reference)
     proof = replay(folder, runner, model, sample, env, label, workspace=workspace, profiler=tool)
     require(proof["matched"], "profiled outputs differ from the unprofiled replay: " + label)
     export_csv(folder, tool, env)

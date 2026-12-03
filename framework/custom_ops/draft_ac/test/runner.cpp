@@ -48,9 +48,10 @@ aclrtMemMallocPolicy PagePolicy(const std::string& name) {
 }
 int main(int argc,char** argv) {
     try {
-        const bool capture = argc == 9 && std::string(argv[8]) == "--capture";
+        const bool timed_capture = argc == 9 && std::string(argv[8]) == "--timed-capture";
+        const bool capture = timed_capture || (argc == 9 && std::string(argv[8]) == "--capture");
         const bool snapshot = argc == 8 || capture;
-        if(argc!=5 && !snapshot) throw std::runtime_error("usage: runner DEVICE OM CASE_DIR INPUT_DIR [WORK_BYTES WORK_POLICY IO_POLICY [--capture]]");
+        if(argc!=5 && !snapshot) throw std::runtime_error("usage: runner DEVICE OM CASE_DIR INPUT_DIR [WORK_BYTES WORK_POLICY IO_POLICY [--capture|--timed-capture]]");
         Session s; s.device=std::stoi(argv[1]); std::string dir=argv[3],source=argv[4];
         const auto inputs=Specs(dir+"/inputs.tsv"),outputs=Specs(dir+"/outputs.tsv");
         const auto work_policy = snapshot ? PagePolicy(argv[6]) : ACL_MEM_MALLOC_HUGE_FIRST;
@@ -117,6 +118,7 @@ int main(int argc,char** argv) {
         }
         Timing timing; timing.continuous=!capture; timing.collectPrepare=false;
         timing.warmup=capture?0:5; timing.repetitions=capture?0:30;
+        if (timed_capture) { timing.warmup=3; timing.repetitions=10; }
         auto restore_capture = [&]() {
             for (size_t i=0; capture && i<inputs.size(); ++i) {
                 if (!changed_input[i]) continue;

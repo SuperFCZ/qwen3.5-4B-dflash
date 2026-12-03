@@ -435,6 +435,10 @@ std::string ProfileChunk(AclChunkExecutor& executor,
     if (wide) {
       expected_calls.clear();
       auto pages = expected;
+      if (executor.has_target_prefill512()) {
+        if (pages / 8) expected_calls["target_prefill512"] = pages / 8;
+        pages %= 8;
+      }
       if (executor.has_target_prefill256()) {
         if (pages / 4) expected_calls["target_prefill256"] = pages / 4;
         pages %= 4;

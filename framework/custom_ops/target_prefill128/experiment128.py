@@ -2,16 +2,19 @@
 
 from collections import Counter, defaultdict
 from pathlib import Path
+import json
 import math
+import mmap
+import re
 import shutil
 
 import numpy as np
 
-from wide_graph import DQ, MM, OP, QUAD, FEATURE_PAGES, c, require
+from wide_graph import DQ, MM, OP, QUAD, STREAM, FEATURE_PAGES, c, require
 from pair_graph import HERE as PAIR
 from pair_reference import compile_om
 from package import build_install, generate, write_preset
-from c_profile_graph import read_om_json
+from c_profile_graph import node_summary, read_om_json
 from run_prefill_head import capture
 
 
@@ -38,10 +41,53 @@ def compile_body(d, graph, atc, env):
     return compile_om(d, graph, atc, env, dump=True)
 
 
+def large_om_nodes(path, kinds):
+    """Read ATC's op arrays a node at a time. Large Const payloads stay mapped on disk."""
+    arrays = re.compile(rb'(?<!\\)"op"\s*:\s*\[')
+    punctuation = re.compile(rb'[{}"]')
+    quoted = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.S)
+    whitespace = re.compile(rb"\s*")
+    type_field = re.compile(
+        rb'"type"\s*:\s*(?:\[\s*)?"(?:' + b"|".join(re.escape(k.encode()) for k in kinds) + rb')"'
+    )
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        pos = 0
+        while array := arrays.search(data, pos):
+            pos = whitespace.match(data, array.end()).end()
+            while data[pos : pos + 1] != b"]":
+                start = pos
+                require(data[pos : pos + 1] == b"{", "unexpected ATC op entry")
+                depth, pos = 1, pos + 1
+                while depth:
+                    mark = punctuation.search(data, pos)
+                    require(mark is not None, "incomplete ATC op")
+                    char = data[mark.start()]
+                    if char == 34:
+                        string = quoted.match(data, mark.start())
+                        require(string is not None, "incomplete ATC string")
+                        pos = string.end()
+                    else:
+                        depth += 1 if char == 123 else -1
+                        pos = mark.end()
+                if type_field.search(data, start, pos):
+                    node = node_summary(json.loads(data[start:pos]))
+                    if node["type"] in kinds:
+                        yield node
+                pos = whitespace.match(data, pos).end()
+                if data[pos : pos + 1] == b"]":
+                    break
+                require(data[pos : pos + 1] == b",", "missing ATC node separator")
+                pos = whitespace.match(data, pos + 1).end()
+            pos += 1
+
+
 def audit(source, candidate, panel, wide_gate, *, width=128):
-    old = read_om_json(c.verify(source["dump"]))
-    new = read_om_json(c.verify(candidate["dump"]))
     state_families = ("CacheUpdate", "ChunkGatedDeltaRule", "AdnFusedInferAttention", "AdnRmsNorm")
+    kinds = {*state_families, DQ, MM, OP, QUAD, STREAM}
+
+    def nodes(model):
+        path = c.verify(model["dump"])
+        return large_om_nodes(path, kinds) if path.stat().st_size > 256 * 1024**2 else read_om_json(path)
 
     def binding(n):
         a = {x["key"]: x.get("value") or {} for x in n["attributes"]}
@@ -51,18 +97,19 @@ def audit(source, candidate, panel, wide_gate, *, width=128):
         return tuple(map(int, (desc.get("shape") or {}).get("dim", [])))
 
     providers = defaultdict(set)
-    for n in old:
+    for n in nodes(source):
         if n["type"] in (*state_families, DQ, MM):
             providers[n["type"]].add(binding(n))
     counts = Counter()
-    panel_kind = QUAD if width == 256 and wide_gate else OP
-    for n in new:
+    panel_rows = width if wide_gate else width // 2
+    panel_kind = {256: QUAD, 512: STREAM}.get(panel_rows, OP)
+    for n in nodes(candidate):
         typ = n["type"]
-        if typ not in (*state_families, DQ, MM, OP, QUAD):
+        if typ not in (*state_families, DQ, MM, OP, QUAD, STREAM):
             continue
         engine, pkg = binding(n)
         require(engine == "AIcoreEngine", f"{n['name']} selected {engine}")
-        if typ in (OP, QUAD):
+        if typ in (OP, QUAD, STREAM):
             require(
                 typ == panel_kind and (not pkg or Path(pkg).resolve() == panel),
                 f"wrong Gate/Up provider at {n['name']}",
@@ -72,8 +119,11 @@ def audit(source, candidate, panel, wide_gate, *, width=128):
         counts[typ] += 1
         if typ in (MM, panel_kind):
             shape = dims(n["input_desc"][0])
-            rows = width // 2 if typ == panel_kind and not wide_gate else width
+            rows = panel_rows if typ == panel_kind else width
             logical_rows = shape[1] if typ == panel_kind and len(shape) == 3 else math.prod(shape[:-1])
+            if typ == STREAM:
+                require(shape == (4, 80, 128, 32), "wrong streamed activation layout: " + n["name"])
+                logical_rows = shape[0] * shape[2]
             require(
                 logical_rows == rows
                 and n["output_desc"]
@@ -151,7 +201,7 @@ def reference_writes(abi, start, inputs, left, right, actual, *, half_pages=1):
     return bad
 
 
-def check_blocks(d, runner, old, new, tokens, env, candidate_env, *, width=128):
+def check_blocks(d, runner, old, new, tokens, env, candidate_env, *, width=128, timed_runner=None):
     half = width // 2
     state = {}
     for s in old["abi"]["inputs"][3:]:
@@ -161,7 +211,7 @@ def check_blocks(d, runner, old, new, tokens, env, candidate_env, *, width=128):
         state[s["name"]] = c.identity(path)
     tests = [(0, width), (width, width - 64 + 1)]
     tail = len(tokens) % width
-    if width == 256 and 193 < tail < width:
+    if width >= 256 and width - 64 + 1 < tail < width:
         tests.append((width, tail))
     require(
         all(start + length <= len(tokens) for start, length in tests),
@@ -175,17 +225,29 @@ def check_blocks(d, runner, old, new, tokens, env, candidate_env, *, width=128):
         root = d / f"p{start}-r{length}"
         root.mkdir()
         ids = tokens[start : start + length]
+        timed = timed_runner is not None and start == 0
+        exe = timed_runner if timed else runner
         if start not in left_at:
             left_at[start] = capture(
-                root / "left", runner, old, write_controls(root / "a", ids[:half], start, half, state), env
+                root / "left",
+                exe,
+                old,
+                write_controls(root / "a", ids[:half], start, half, state),
+                env,
+                timed=timed,
             )
         left = left_at[start]
         mid = {k: left[0][k] for k in state}
         right = capture(
-            root / "right", runner, old, write_controls(root / "b", ids[half:], start + half, half, mid), env
+            root / "right",
+            exe,
+            old,
+            write_controls(root / "b", ids[half:], start + half, half, mid),
+            env,
+            timed=timed,
         )
         source = write_controls(root / "both", ids, start, width, state)
-        outs, refs = capture(root / "wide", runner, new, source, candidate_env)
+        outs, refs = capture(root / "wide", exe, new, source, candidate_env, timed=timed)
         expected = dict(right[0])
         half_pages = half // 64
         for j in range(half_pages):
@@ -214,5 +276,24 @@ def check_blocks(d, runner, old, new, tokens, env, candidate_env, *, width=128):
             f"reference write differences {bad_refs}, differing outputs {list(bad)[:8]}",
             flush=True,
         )
+        if timed:
+            series = {
+                k: c.read(root / k / "case/execution.json")["timing"]["execute_sync"]["samples_ms"]
+                for k in ("left", "right", "wide")
+            }
+            require(
+                all(
+                    len(values) == 10 and all(math.isfinite(x) and x > 0 for x in values)
+                    for values in series.values()
+                ),
+                "invalid guarded Execute+Sync samples",
+            )
+            before = sum(sum(series[k]) / len(series[k]) for k in ("left", "right"))
+            after = sum(series["wide"]) / len(series["wide"])
+            records[-1]["replay_ms"] = dict(reference_mean=before, candidate_mean=after, samples=series)
+            print(
+                f"Guarded replay: 2xM{half} -> M{width} mean Execute+Sync {before:.3f} -> {after:.3f} ms",
+                flush=True,
+            )
         states[start + length] = {k: right[0][k] for k in state}
     return records

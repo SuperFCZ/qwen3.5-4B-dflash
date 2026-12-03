@@ -133,7 +133,7 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
           "chunk plan needs single_draft16_64_gears; regenerate the plan with current AIR/OM and runner");
   const std::set<std::string> roles{"target_prefill", "target_decode",
                                     "target_verify", "draft", "draft_context64", "target_prefill_head", "target_prefill128",
-                                    "target_prefill256"};
+                                    "target_prefill256", "target_prefill512"};
   while (input >> word && word == "graph") {
     ChunkGraph graph;
     std::string filename;
@@ -233,6 +233,10 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
   if (result.graphs.count("target_prefill256")) {
     Require(result.graphs.count("target_prefill128"), "four-page Prefill requires the M128 tail gear");
     ValidateWidePrefill(result.graphs.at("target_prefill"), result.graphs.at("target_prefill256"), 4);
+  }
+  if (result.graphs.count("target_prefill512")) {
+    Require(result.graphs.count("target_prefill256"), "eight-page Prefill requires the M256 tail gear");
+    ValidateWidePrefill(result.graphs.at("target_prefill"), result.graphs.at("target_prefill512"), 8);
   }
   const auto& first = result.graphs.at("target_prefill").outputs.front();
   const bool split = result.graphs.count("target_prefill_head") != 0;

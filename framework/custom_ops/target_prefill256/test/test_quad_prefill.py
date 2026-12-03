@@ -48,8 +48,20 @@ def test_two_a_tiles_cover_all_rows_and_reuse_each_b_payload(tile):
     )
 
 
-@pytest.mark.parametrize("fallback", ["none", "build", "state"])
-def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeypatch, fallback):
+@pytest.mark.parametrize(
+    "target_width,fallback",
+    [
+        (256, "none"),
+        (256, "build"),
+        (256, "state"),
+        (512, "none"),
+        (512, "build"),
+        (512, "state"),
+        (512, "screen"),
+        (512, "split_unavailable"),
+    ],
+)
+def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeypatch, target_width, fallback):
     spec = importlib.util.spec_from_file_location("quad_bench", Path(__file__).resolve().parents[1] / "run.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -62,7 +74,8 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
     def record(path, value):
         return file(path, json.dumps(value))
 
-    base = tmp_path / "target-prefill128-control"
+    previous_width = target_width // 2
+    base = tmp_path / f"target-prefill{previous_width}-control"
     gate = tmp_path / "gate"
     out = tmp_path / "output"
     for d in (base, gate, out):
@@ -84,10 +97,16 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
     parent = record(
         gate / "result.json", dict(capture=all20["index"], plan=plan, variants={"verify": "pack128-prefetch"})
     )
+    if target_width == 512:
+        m128 = tmp_path / "m128"
+        m128.mkdir()
+        receipts = mod.Stages(m128, None)
+        receipts.run("atc", {"inputs": [{}, atc, binding, str(tmp_path / "m128panel")]}, lambda d: old)
+        parent = record(m128 / "result.json", dict(model=old["om"], baseline=parent))
     archive = mod.Stages(base, None)
     archive.run("atc", {"inputs": [{}, atc, binding, str(tmp_path / "panels")]}, lambda d: old)
     archive.run("blocks", {"inputs": [{}, old["om"], [], oldexe, "code"]}, lambda d: [])
-    prompts = [dict(id="s", group="short", tokens=[2]), dict(id="l", group="long", tokens=[2] * 256)]
+    prompts = [dict(id="s", group="short", tokens=[2]), dict(id="l", group="long", tokens=[2] * target_width)]
     header = "QWEN35_PROMPT_BATCH_V1\n"
     lines = [p["id"] + ' "' + ",".join(map(str, p["tokens"])) + '"\n' for p in prompts]
     history = dict(batch=file(out / "all.txt", header + "".join(lines)), prompts=prompts)
@@ -116,7 +135,7 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
     record(
         base / "result.json",
         dict(
-            mode="M128",
+            mode=f"M{previous_width}",
             status="MEASURED_AND_PROFILED",
             max_draft_tokens=15,
             same_workload=True,
@@ -128,7 +147,7 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
             runner=oldexe,
             captures=controls,
             plan=plan,
-            groups={},
+            groups={"all": {"candidate": {"total": {"mean_ms": 100}}}},
         ),
     )
     monkeypatch.setenv("CANN_ROOT", str(tmp_path))
@@ -145,14 +164,19 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
         return dict(root=str(tmp_path / "quad"), binaries=[])
 
     monkeypatch.setattr(mod, "wide_package", package)
+    monkeypatch.setattr(mod, "build_replay_runner", lambda d, *a: file(d / "timed"))
     monkeypatch.setattr(
         mod,
         "export",
         lambda d, desc, source, panels, **kw: dict(air=file(d / "air"), abi={"inputs": [], "outputs": []}),
     )
-    monkeypatch.setattr(
-        mod, "compile_body", lambda d, air, atc, env: dict(om=file(d / "om", "candidate"), abi=air["abi"])
-    )
+
+    def compile_body(d, air, atc, env):
+        if fallback == "split_unavailable" and d.name.endswith("-split256"):
+            raise RuntimeError("split unavailable")
+        return dict(om=file(d / "om", "candidate"), abi=air["abi"])
+
+    monkeypatch.setattr(mod, "compile_body", compile_body)
     monkeypatch.setattr(mod, "audit", lambda *args, **kwargs: {})
     monkeypatch.setattr(
         mod,
@@ -161,6 +185,12 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
             dict(
                 capture=file(d / "p0-r256/wide/case/execution.json"),
                 matched=fallback != "state" or d.name != "blocks",
+                replay_ms=dict(
+                    reference_mean=240,
+                    candidate_mean=238
+                    if d.name == "blocks" and fallback in ("screen", "split_unavailable")
+                    else 200,
+                ),
             )
         ],
     )
@@ -184,7 +214,7 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
     def compare_data(d, h, ctrl, cand, prior_plan, quad_plan, oldgroups, *, width):
         assert (
             set(ctrl["reports"]) == {"s", "l"}
-            and width == 256
+            and width == target_width
             and prior_plan == plan
             and prior_plan != quad_plan
         )
@@ -193,15 +223,19 @@ def test_driver_reuses_separate_archived_cohorts_and_keeps_k15(tmp_path, monkeyp
 
     monkeypatch.setattr(mod, "compare", compare_data)
     monkeypatch.setattr(mod, "bind_msprof", lambda *a: {"file": atc})
-    monkeypatch.setattr(mod, "profile_tasks", lambda *a, panel_op: {"task_ms": {panel_op: 1}})
+    monkeypatch.setattr(mod, "profile_tasks", lambda *a, panel_op, timed_reference: {"task_ms": {panel_op: 1}})
     state = {}
     assert (
-        mod.run(out, SimpleNamespace(from_run=base.name, resume=None, split_gate=False), state)
+        mod.run(
+            out, SimpleNamespace(from_run=base.name, resume=None, split_gate=False, rows=target_width), state
+        )
         == "MEASURED_AND_PROFILED"
     )
     assert ("quad_build_error" in state) == (fallback == "build")
     assert ("quad_state_difference" in state) == (fallback == "state")
-    assert state["mode"] == ("M256" if fallback == "none" else "M256-with-M128-GateUp")
+    exact = fallback in ("none", "split_unavailable")
+    assert state["mode"] == (f"M{target_width}" if exact else f"M{target_width}-with-M{previous_width}-GateUp")
+    assert ("split_screen_error" in state) == (fallback == "split_unavailable")
 
 
 @pytest.mark.parametrize("valid", [193, 210, 215, 255, 256])
@@ -211,7 +245,7 @@ def test_four_page_projection_matches_two_wide_calls(valid):
     widen(m128, abi, layers, panels)
     quad, counts = widen(src, abi, layers, panels, pages=4)
     assert counts[MM] == counts[DQ] == 1 and quad["inputs"][0]["shape"] == [1, 256]
-    assert [p["name"] for p in quad["outputs"][-3:]] == list(FEATURE_PAGES[1:])
+    assert [p["name"] for p in quad["outputs"][-3:]] == list(FEATURE_PAGES[1:4])
     x = np.random.default_rng(valid).integers(0, 50, (1, 256))
     x[:, valid:] = 0
     start = 256
@@ -263,7 +297,14 @@ def test_four_page_reference_writes_only_admit_original_or_final_pages(tmp_path)
 
 
 @pytest.mark.parametrize(
-    "sizes", [(63, 64), (193, 210, 255, 256, 512), (65, 128, 129, 192, 193, 256, 257, 320, 321, 449, 513)]
+    "sizes",
+    [
+        (63, 64),
+        (193, 210, 255, 256, 512),
+        (65, 128, 129, 192, 193, 256, 257, 320, 321, 449, 513),
+        (449, 466, 471, 511, 512, 978, 1024),
+        (448, 449, 512, 513, 576, 577, 640, 641, 768, 769, 961),
+    ],
 )
 def test_mixed_gears_real_scheduler(tmp_path, sizes):
     exe = os.getenv("QWEN35_CPP_TEST_RUNNER")
@@ -272,9 +313,9 @@ def test_mixed_gears_real_scheduler(tmp_path, sizes):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "draft_w8_e2e/test"))
     from test_prefill_head import make_split_plan
 
-    _, plan, _, parts = make_split_plan(tmp_path, capacity=1024)
+    _, plan, _, parts = make_split_plan(tmp_path, capacity=2048)
     plans = {}
-    for width in (128, 256):
+    for width in (128, 256, 512):
         abi = copy.deepcopy(parts["body"]["abi"])
         abi["inputs"][0]["shape"][1] = width
         abi["outputs"].extend(dict(abi["outputs"][1], name=n) for n in FEATURE_PAGES[1 : width // 64])
@@ -336,12 +377,16 @@ def test_mixed_gears_real_scheduler(tmp_path, sizes):
             assert record["protocol"]["max_resident_models"] == residents(
                 [dict(tokens=range(i)) for i in sizes], width
             )
-            assert record["abi"].get("target_prefill256", False) == (width == 256)
+            assert record["abi"].get("target_prefill256", False) == (width >= 256)
+            assert record["abi"].get("target_prefill512", False) == (width == 512)
             pages = (n + 63) // 64
-            nq = pages // 4 if width == 256 else 0
-            npair = (pages - 4 * nq) // 2
+            octets = pages // 8 if width == 512 else 0
+            tail = pages - 8 * octets
+            nq = tail // 4 if width >= 256 else 0
+            npair = (tail - 4 * nq) // 2
             for m in record["dflash"]["measurements"]:
                 t = m["stage_ms"]
+                assert len(t.get("target_prefill512", [])) == octets
                 assert (
                     len(t.get("target_prefill256", [])) == nq and len(t.get("target_prefill128", [])) == npair
                 )
@@ -352,16 +397,24 @@ def test_mixed_gears_real_scheduler(tmp_path, sizes):
                 assert len(t["target_prefill_head"]) == 1
                 samples.append((m["generated_token_ids"], m["rounds"], m["stop_reason"]))
         results.append(samples)
-    assert results[0] == results[1]
+    assert results[0] == results[1] == results[2]
 
 
-def test_comparison_matches_previous_m128_cohort_denominators(tmp_path):
+@pytest.mark.parametrize("width", [256, 512])
+def test_comparison_matches_previous_cohort_denominators(tmp_path, width):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "draft_w8_e2e/test"))
     from test_workspace import case
     from context_measure import timings
     from run_workspace import request_summary
 
-    prompts = [dict(id="s", group="short", tokens=[1] * 32), dict(id="l", group="long", tokens=[1] * 257)]
+    prompts = [
+        dict(id="s", group="short", tokens=[1] * 32),
+        dict(id="l", group="long", tokens=[1] * (width + 1)),
+    ]
+    previous = width // 2
+    old_role = f"target_prefill{previous}"
+    new_role = f"target_prefill{width}"
+    graphs = 7 if previous == 128 else 8
     old, new = {"sha256": "old"}, {"sha256": "new"}
     saved = {}
     prev = {"reports": {}}
@@ -369,22 +422,26 @@ def test_comparison_matches_previous_m128_cohort_denominators(tmp_path):
     all_rows = []
     for p in prompts:
         a = case(p, old, 1)
-        a["abi"].update(graph_count=7, om_count=7, split_target_prefill_head=True, target_prefill128=True)
-        a["protocol"]["max_resident_models"] = residents([p], 128)
+        a["abi"].update(
+            graph_count=graphs, om_count=graphs, split_target_prefill_head=True, target_prefill128=True
+        )
+        a["abi"][old_role] = True
+        a["protocol"]["max_resident_models"] = residents([p], previous)
         for m in a["dflash"]["measurements"]:
             m["stage_ms"].update(
                 target_prefill=[70],
                 target_prefill_head=[3],
-                target_prefill128=([110, 112] if p["group"] == "long" else []),
             )
+            m["stage_ms"][old_role] = [110, 112] if p["group"] == "long" else []
         b = copy.deepcopy(a)
-        b["abi"].update(target_prefill256=True, graph_count=8, om_count=8)
+        b["abi"].update(graph_count=graphs + 1, om_count=graphs + 1)
+        b["abi"][new_role] = True
         b["model"] = new
-        caps[p["group"]] = dict(reports={}, residents=residents([p], 256))
+        caps[p["group"]] = dict(reports={}, residents=residents([p], width))
         b["protocol"]["max_resident_models"] = caps[p["group"]]["residents"]
         if p["group"] == "long":
             for m in b["dflash"]["measurements"]:
-                m["stage_ms"].update(target_prefill128=[], target_prefill256=[190])
+                m["stage_ms"].update({old_role: [], new_role: [190]})
                 m["latency_ms"]["prefill"] -= 32
                 m["latency_ms"]["model_total"] -= 32
         for prefix, obj, cap in (("o", a, prev), ("n", b, caps[p["group"]])):
@@ -397,8 +454,10 @@ def test_comparison_matches_previous_m128_cohort_denominators(tmp_path):
         all_rows.extend(group_rows)
         saved[p["group"]] = {"candidate": request_summary(group_rows)}
     saved["all"] = {"candidate": request_summary(all_rows)}
-    result = compare(tmp_path, dict(prompts=prompts), prev, caps, old, new, saved, width=256)
+    result = compare(tmp_path, dict(prompts=prompts), prev, caps, old, new, saved, width=width)
     a, b = result["groups"]["long"].values()
     assert result["same_workload"] and result["round_matches"] == result["token_matches"] == 6
     assert (a["paired_pages_ms"]["mean_ms"], b["paired_pages_ms"]["mean_ms"]) == (222, 190)
-    assert b["gear_calls"] == {"64": 3, "128": 0, "256": 3}
+    expected = {str(m): 0 for m in (64, 128, 256, 512) if m <= width}
+    expected.update({"64": 3, str(width): 3})
+    assert b["gear_calls"] == expected
