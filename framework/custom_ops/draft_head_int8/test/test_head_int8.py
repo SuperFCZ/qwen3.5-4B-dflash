@@ -327,3 +327,42 @@ def test_real_evaluation_protocol_full_margins_and_three_timing_passes(tmp_path,
     times = dev.paired(dict(spec, phase="paired", models=dict.fromkeys(modes, {}), audit_ids=refs), dest)
     assert all(x["n"] == 15 and len(x["rounds"]) == 3 for x in times.values())
     assert np.all(np.load(dest / "fp16-ids.npy") >= 0)
+
+
+def test_draft_and_verify_airs_loaded_separately_can_copy_native_template(tmp_path):
+    from pair_graph import load_model, nd_desc
+
+    draft, _, weight, fp, templates = graph(tmp_path)
+    rows, k, n = 15, weight.shape[1], weight.shape[0]
+    target = type(draft)(name="separately_exported_verify")
+    g = target.graph.add(name="verify")
+    dq = g.op.add()
+    dq.CopyFrom(templates[0])
+    dq.attr["template_attribute"].s = b"from-verify"
+    nd_desc(dq.input_desc.add(), "x", 2, [1, rows + 1, k])
+    w = g.op.add(name="template_w", type="FileConstant")
+    w.attr["shape"].list.i.extend([k, n])
+    g.op.add(name="template_rows", type="Reshape")
+    mm = g.op.add()
+    mm.CopyFrom(templates[1])
+    mm.attr["transpose_x1"].b = False
+    for name in ("x1", "x2", "scale", "offset", "bias", "pertoken_scale"):
+        mm.input_desc.add(name=name).attr["slot"].s = name.encode()
+    # The board loads these two AIRs independently on each head compile.
+    desc = c.identity(os.environ["DFLASH_GE_DESCRIPTOR"])
+
+    def saved(model, path):
+        path.write_bytes(model.SerializeToString(deterministic=True))
+        return load_model(desc, c.identity(path))
+
+    m_draft = saved(draft, tmp_path / "draft.air")
+    m_verify = saved(target, tmp_path / "verify.air")
+    packed = quantize(tmp_path, fp, n, k)
+    result, _ = standalone(m_draft, "w8a8", packed, native_template(m_verify, k, n), audit=True)
+    original = next(a for a in m_verify.graph[0].op if a.type == DQ)
+    dq = next(a for a in result.graph[0].op if a.type == DQ)
+    matmul = next(a for a in result.graph[0].op if a.type == MM)
+    assert dq.attr["template_attribute"].s == b"from-verify"
+    assert matmul.input_desc[4].attr["slot"].s == b"bias" and list(matmul.input[3:5]) == ["", ""]
+    dq.attr["template_attribute"].s = b"changed"
+    assert original.attr["template_attribute"].s == b"from-verify"

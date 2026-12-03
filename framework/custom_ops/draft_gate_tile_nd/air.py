@@ -1,6 +1,7 @@
 """Copy the real single-Gate graph, replacing its sole NZ operand with a typed ND tile constant."""
 
 import importlib.util
+from functools import lru_cache
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,6 +11,13 @@ from layout import K, M, N, NZ, TILE, OLD_OP, OP, pack, require, sha
 
 
 def protobuf_classes(descriptor):
+    # CopyFrom requires the same message class, even for identical wire schemas.
+    # Reuse the descriptor pool for independently loaded AIRs, never the graph instances.
+    return _protobuf_classes(bytes(descriptor))
+
+
+@lru_cache(maxsize=4)
+def _protobuf_classes(descriptor):
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
     desc = descriptor_pb2.FileDescriptorSet.FromString(descriptor)
