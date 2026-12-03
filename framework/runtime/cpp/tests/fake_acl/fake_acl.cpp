@@ -452,8 +452,11 @@ aclError aclrtMalloc(void** device_ptr, std::size_t size, aclrtMemMallocPolicy p
 
 aclError aclrtFree(void* device_ptr) {
   if (FailCleanup("aclrtFree")) return 38;
-  for (const auto& item : fixtures)
+  for (const auto& item : fixtures) {
     if (item.second.workspace == device_ptr || item.second.weights == device_ptr) return 39;
+    for (const auto& [name, binding] : item.second.external)
+      if (AllocationOwner(binding.first, binding.second) == device_ptr) return 39;
+  }
   discard_allocations.erase(device_ptr);
   device_allocations.erase(device_ptr);
   std::free(device_ptr);
@@ -621,8 +624,9 @@ aclError aclmdlSetExternalWeightAddress(aclmdlConfigHandle* cfg, const char* nam
   return ACL_SUCCESS;
 }
 aclError aclmdlLoadWithConfig(const aclmdlConfigHandle* cfg, std::uint32_t* id) {
-  if (cfg->type!=ACL_MDL_LOAD_FROM_FILE_WITH_MEM) return 62;
-  auto rc = aclmdlLoadFromFileWithMem(cfg->path.c_str(), id, cfg->work, cfg->bytes, nullptr, 0);
+  if (cfg->type!=ACL_MDL_LOAD_FROM_FILE_WITH_MEM && cfg->type!=ACL_MDL_LOAD_FROM_FILE) return 62;
+  auto rc = cfg->type==ACL_MDL_LOAD_FROM_FILE ? aclmdlLoadFromFile(cfg->path.c_str(), id) :
+      aclmdlLoadFromFileWithMem(cfg->path.c_str(), id, cfg->work, cfg->bytes, nullptr, 0);
   if (rc==ACL_SUCCESS)
     for (const auto& [name, binding] : cfg->external)
       if (fixtures.at(*id).stored_weights.count(name)) fixtures.at(*id).external[name] = binding;

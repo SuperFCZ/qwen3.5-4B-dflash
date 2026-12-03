@@ -11,6 +11,7 @@ typedef int aclError;
 static const aclError ACL_SUCCESS = 0;
 static const aclError ACL_ERROR_INVALID_PARAM = 100000;
 #define ACL_MDL_LOAD_FROM_FILE_WITH_MEM 2
+#define ACL_MDL_LOAD_FROM_FILE 1
 typedef enum aclmdlConfigAttr {
   ACL_MDL_LOAD_TYPE_SIZET = 1, ACL_MDL_PATH_PTR = 2,
   ACL_MDL_WORKSPACE_ADDR_PTR = 7, ACL_MDL_WORKSPACE_SIZET = 8,

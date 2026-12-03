@@ -25,6 +25,7 @@ struct ChunkGraph {
   std::vector<TensorSpec> inputs, outputs;
   struct Constant { std::filesystem::path path; std::string sha256; std::size_t bytes; };
   std::map<std::string, Constant> constants;
+  std::map<std::string, Constant> external_weights;
 };
 struct ChunkPlan {
   std::string abi = "qwen35-dflash-chunk-v4";
@@ -32,6 +33,7 @@ struct ChunkPlan {
   std::size_t capacity = 0;
   std::int64_t vocabulary = 0;
   std::map<std::string, ChunkGraph> graphs;
+  bool all_prefills_resident = false;
 };
 ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
                         const std::string& mode = "paired");
@@ -87,6 +89,8 @@ class AclChunkExecutor final : public ChunkExecutor {
   void UnloadModels();
   void LoadMode(const std::string& mode);
   void Synchronize();
+  void SamplePromptMemory(const std::string& prompt) const;
+  std::string CheckPrefillPrefix(const std::vector<std::int64_t>& ids, std::int64_t pad);
   // Diagnostic only: snapshot OM inputs before a Draft capture window.
   std::map<std::string, std::string> DraftInputHashes(std::int64_t anchor,
                                                     std::size_t proposal_count);

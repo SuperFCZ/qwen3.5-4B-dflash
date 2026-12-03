@@ -50,6 +50,7 @@ struct Arguments {
   std::size_t max_draft_tokens = 15;
   std::size_t warmup = 3;
   std::size_t repetitions = 10;
+  std::size_t check_prefill_prefix = 0;
   bool trace_rounds = false;
   bool low_memory = false;
   std::size_t debug_draft_replay = 0;
@@ -86,6 +87,7 @@ void Usage(std::ostream& stream) {
          << "  --debug-draft-workspace MODE shared (default) or private; debug replay only\n"
          << "  --debug-draft-inputs PATH    reuse a previous replay's inputs directory\n";
   stream << "  --trace-rounds               record chunk proposals, verify and emitted tokens\n";
+  stream << "  --check-prefill-prefix N     after a DFlash batch, compare gears and hash prefix states outside timing\n";
   stream << "  --profile-stage STAGE       diagnostic prefill/decode (ordinary), prefill/draft/verify (dflash), or all\n"
          << "  --profile-mode MODE         ordinary or dflash; use tools/run_msprof.sh --profile-backend cpp\n"
          << "  --profile-output PATH       new raw msprof directory (controller owned)\n"
@@ -271,6 +273,12 @@ Arguments ParseArguments(int argc, char** argv) {
     }
     if (result.prompt_batch.empty()) throw std::invalid_argument("prompt batch is empty");
   }
+  const auto prefix = ParseInt64(TakeOptional(&values, "check-prefill-prefix", "0"), "check-prefill-prefix");
+  if (prefix < 0 || (prefix > 0 && (result.mode != "dflash" || result.model_kind != "chunk" ||
+      std::none_of(result.prompt_batch.begin(), result.prompt_batch.end(), [&](const auto& item) {
+        return item.tokens.size() >= static_cast<std::size_t>(prefix);
+      })))) throw std::invalid_argument("prefix check needs a DFlash chunk batch with a sufficiently long prompt");
+  result.check_prefill_prefix = static_cast<std::size_t>(prefix);
   result.eos_token_ids = ParseTokenIds(
       TakeOptional(&values, "eos-token-ids", ""), true, "eos-token-ids");
   result.pad_token_id = ParseInt64(
@@ -822,6 +830,8 @@ bool RunPromptBatch(const Arguments& arguments, qwen35::dflash::GraphExecutor& e
       std::cerr << "[prompt-batch] " << item.id << " FAIL: " << error.what() << '\n';
     }
     records[i].elapsed_ms = elapsed(start);
+    if (arguments.check_prefill_prefix)
+      dynamic_cast<qwen35::dflash::AclChunkExecutor&>(executor).SamplePromptMemory(item.id);
   }
   double unload_ms = 0;
   std::string batch_error;
@@ -927,6 +937,16 @@ bool RunPromptBatch(const Arguments& arguments, qwen35::dflash::GraphExecutor& e
          << "\",\"startup_ms\":{\"acl_and_model_load\":" << load_ms << ",\"mode_switch_unload\":" << unload_ms
          << "},\"cases\":[" << cases.str() << ']';
   if (!batch_error.empty()) report << ",\"error\":\"" << JsonEscape(batch_error) << '"';
+  if (arguments.check_prefill_prefix && ok) {
+    const auto n = arguments.check_prefill_prefix;
+    const auto item = std::find_if(arguments.prompt_batch.begin(), arguments.prompt_batch.end(),
+        [&](const auto& x) { return x.tokens.size() >= n; });
+    std::vector<std::int64_t> prefix(item->tokens.begin(), item->tokens.begin()+n);
+    auto& chunk = dynamic_cast<qwen35::dflash::AclChunkExecutor&>(executor);
+    const auto result = chunk.CheckPrefillPrefix(prefix, arguments.pad_token_id);
+    report << ",\"prefill_check\":{\"prompt\":\"" << JsonEscape(item->id)
+           << "\",\"rows\":" << n << ",\"result\":" << result << '}';
+  }
   report << '}';
   dynamic_cast<qwen35::dflash::AclChunkExecutor&>(executor).Close();
   AtomicWrite(arguments.output, report.str());
@@ -954,6 +974,7 @@ int main(int argc, char** argv) {
     if (arguments.model_kind == "chunk") {
       std::vector<std::size_t> lengths;
       for (const auto& item : arguments.prompt_batch) lengths.push_back(item.tokens.size());
+      if (arguments.check_prefill_prefix) lengths.push_back(1);  // An arbitrary diagnostic tail can use M64.
       if (lengths.empty() && !arguments.prompt_token_ids.empty()) lengths.push_back(arguments.prompt_token_ids.size());
       executor = std::make_unique<qwen35::dflash::AclChunkExecutor>(
           arguments.model, arguments.device_id,

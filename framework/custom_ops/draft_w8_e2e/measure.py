@@ -53,7 +53,7 @@ def runner(d, history, cann, env, *, rebuild=False):
     return dict(file=c.identity(p), same_as_archive=c.sha(p) == history["runner"]["sha256"])
 
 
-def launch(d, history, plan, exe, env, *, canary=False, reference_command=None):
+def launch(d, history, plan, exe, env, *, canary=False, reference_command=None, check_prefill_prefix=0):
     batch = c.verify(history["batch"])
     selected = history["prompts"]
     if canary:
@@ -108,6 +108,8 @@ def launch(d, history, plan, exe, env, *, canary=False, reference_command=None):
         for option in ("--prompt-batch", "--output"):
             expected[expected.index(option) + 1] = cmd[cmd.index(option) + 1]
         require(cmd == expected, "generation command differs from the archived protocol")
+    if check_prefill_prefix:
+        cmd.extend(["--check-prefill-prefix", str(check_prefill_prefix)])
     c.write(d / "command.json", cmd)
     print(
         (

@@ -81,7 +81,7 @@ def large_om_nodes(path, kinds):
             pos += 1
 
 
-def audit(source, candidate, panel, wide_gate, *, width=128):
+def audit(source, candidate, panel, wide_gate, *, width=128, n128_weights=False):
     state_families = ("CacheUpdate", "ChunkGatedDeltaRule", "AdnFusedInferAttention", "AdnRmsNorm")
     kinds = {*state_families, DQ, MM, OP, QUAD, STREAM}
 
@@ -114,6 +114,11 @@ def audit(source, candidate, panel, wide_gate, *, width=128):
                 typ == panel_kind and (not pkg or Path(pkg).resolve() == panel),
                 f"wrong Gate/Up provider at {n['name']}",
             )
+            if n128_weights:
+                require(
+                    dims(n["input_desc"][1]) == (144, 4, 160, 16, 32),
+                    "compiled Gate/Up requires a different weight layout: " + n["name"],
+                )
         else:
             require((engine, pkg) in providers[typ], f"different native provider at {n['name']}")
         counts[typ] += 1

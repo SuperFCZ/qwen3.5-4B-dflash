@@ -134,7 +134,14 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
   const std::set<std::string> roles{"target_prefill", "target_decode",
                                     "target_verify", "draft", "draft_context64", "target_prefill_head", "target_prefill128",
                                     "target_prefill256", "target_prefill512"};
-  while (input >> word && word == "graph") {
+  Require(static_cast<bool>(input >> word), "truncated chunk plan");
+  if (word == "prefill_residency") {
+    std::string policy;
+    Require(static_cast<bool>(input >> policy >> word) && (policy == "all" || policy == "used"),
+            "invalid Prefill residency policy");
+    result.all_prefills_resident = policy == "all";
+  }
+  while (word == "graph") {
     ChunkGraph graph;
     std::string filename;
     Require(static_cast<bool>(input >> graph.name >> std::quoted(filename) >>
@@ -150,7 +157,22 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
               "chunk OM SHA-256 mismatch: " + graph.name);
     }
     std::set<std::string> inputs, outputs;
-    while (input >> word && (word == "I" || word == "O" || word == "C" || word == "static_gear64")) {
+    while (input >> word && (word == "I" || word == "O" || word == "C" || word == "W" || word == "static_gear64")) {
+      if (word == "W") {
+        std::string basename, payload, sha;
+        std::size_t bytes = 0;
+        Require(static_cast<bool>(input >> std::quoted(basename) >> std::quoted(payload) >> sha >> bytes),
+                "truncated external Prefill weight");
+        Require((graph.name == "target_prefill" || graph.name == "target_prefill128" ||
+                 graph.name == "target_prefill256" || graph.name == "target_prefill512") &&
+                    !basename.empty() && std::filesystem::path(basename).filename() == basename &&
+                    basename != "." && basename != ".." && std::filesystem::path(payload).is_absolute() &&
+                    bytes > 0 && bytes <= (1ULL << 40) && sha.size() == 64 &&
+                    sha.find_first_not_of("0123456789abcdef") == std::string::npos &&
+                    !graph.external_weights.count(basename), "invalid external Prefill weight: " + basename);
+        graph.external_weights.emplace(basename, ChunkGraph::Constant{payload, sha, bytes});
+        continue;
+      }
       if (word == "static_gear64") {
         std::string alternate;
         Require(graph.name == "draft" && graph.static_model64.empty() &&
@@ -216,6 +238,7 @@ ChunkPlan ReadChunkPlan(const std::filesystem::path& path,
       validate_recurrent(graph.outputs);
     }
     result.graphs.emplace(graph.name, std::move(graph));
+    Require(static_cast<bool>(input >> word), "missing chunk plan terminator");
   }
   Require(word == "done" && result.graphs.count("target_prefill") &&
               result.graphs.count("target_verify") &&

@@ -216,7 +216,13 @@ def run(out, args, state):
         return stages.run(name, dict(baseline=baseline, inputs=inputs), fn)
 
     bridge = stage(
-        "bridge", [c.identity(HERE / "acl_bridge.cpp"), str(cann)], lambda d: build_bridge(d, cann, env)
+        "bridge",
+        [
+            c.identity(HERE / "acl_bridge.cpp"),
+            c.identity(HERE.parents[1] / "runtime/cpp/include/qwen35_dflash/external_weights.hpp"),
+            str(cann),
+        ],
+        lambda d: build_bridge(d, cann, env),
     )
     archive_recipe = hashlib.sha256(
         (inspect.getsource(samples) + inspect.getsource(archived)).encode()
@@ -383,11 +389,19 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--from-run", required=True)
     p.add_argument("--resume")
+    p.add_argument(
+        "--four-gears", action="store_true", help="measure all four shared Prefill bodies in full generation"
+    )
     args = p.parse_args()
     out = Path(os.environ["DFLASH_OUTPUT"])
     state = {}
     try:
-        state["status"] = run(out, args, state)
+        if args.four_gears:
+            from four_gears import run_four
+
+            state["status"] = run_four(out, args, state, controls, run_log)
+        else:
+            state["status"] = run(out, args, state)
     except Exception as e:
         state.update(status="FAILED", error=str(e))
         traceback.print_exc()

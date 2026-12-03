@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "qwen35_dflash/chunk.hpp"
+#include "qwen35_dflash/external_weights.hpp"
 #include "qwen35_dflash/sha256.hpp"
 
 namespace qwen35::dflash {
@@ -80,6 +81,7 @@ void LogProcessIdentity() {
 
 struct CleanupAudit {
   std::size_t errors = 0, released_models = 0;
+  bool external_unload_failed = false;
   std::size_t allocated_device_bytes = 0, freed_device_bytes = 0;
 
   void Check(aclError status, const char* operation) noexcept {
@@ -270,6 +272,84 @@ struct Memory {
     if (host) audit.Check(aclrtFreeHost(host), "aclrtFreeHost");
   }
 };
+class PrefillWeightPool {
+ public:
+  explicit PrefillWeightPool(CleanupAudit& audit) : audit_(audit) {}
+  void Clear() {
+    if (audit_.external_unload_failed && !arenas_.empty()) {
+      // A failed unload may still reference these addresses. Device teardown owns reclamation.
+      std::cerr << "[chunk-runtime] external weight release deferred to reset bytes=" << allocated_ << '\n';
+      for (auto& arena : arenas_) arena->device = nullptr;
+    }
+    slots_.clear();
+    arenas_.clear();
+    uploaded_ = allocated_ = 0;
+  }
+  void Prepare(const ChunkGraph& graph, std::vector<const char*>& names,
+               std::vector<void*>& addresses, std::vector<std::size_t>& sizes) {
+    const auto before = uploaded_;
+    std::map<std::string, const ChunkGraph::Constant*> missing;
+    for (const auto& item : graph.external_weights) {
+      const auto& tensor = item.second;
+      if (!slots_.count(tensor.sha256)) missing.emplace(tensor.sha256, &tensor);
+    }
+    auto group = missing.begin();
+    while (group != missing.end()) {
+      auto end = group;
+      std::size_t bytes = 0;
+      for (; end != missing.end(); ++end) {
+        const auto cap = Align(end->second->bytes, 512);
+        if (bytes && bytes + cap > 256ULL * 1024 * 1024) break;
+        bytes += cap;
+      }
+      auto block = std::make_unique<Memory>(audit_);
+      block->bytes = bytes;
+      block->spec.name = "shared_prefill_weights";
+      Check(aclrtMalloc(&block->device, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(Prefill weights)");
+      audit_.allocated_device_bytes += bytes;
+      auto* dest = static_cast<unsigned char*>(block->device);
+      arenas_.push_back(std::move(block));
+      allocated_ += bytes;
+      while (group != end) {
+        const auto& t = *group->second;
+        const auto cap = Align(t.bytes, 512);
+        std::size_t n = 0;
+        auto digest = Sha256FileBlocks(t.path, [&](std::string_view chunk) {
+          Require(chunk.size() <= t.bytes - n, "external weight longer than declared");
+          Check(aclrtMemcpy(dest + n, cap - n, chunk.data(), chunk.size(), ACL_MEMCPY_HOST_TO_DEVICE),
+                "aclrtMemcpy(Prefill weight)");
+          n += chunk.size();
+        });
+        if (digest != t.sha256 || n != t.bytes)
+          throw std::runtime_error("external weight size/hash mismatch: " + t.path.string());
+        if (n < cap) Check(aclrtMemset(dest + n, cap - n, 0, cap - n), "clear external weight padding");
+        slots_.emplace(t.sha256, Slot{dest, t.bytes});
+        dest += cap;
+        uploaded_ += n;
+        ++group;
+      }
+    }
+    for (const auto& [name, t] : graph.external_weights) {
+      const auto& slot = slots_.at(t.sha256);
+      Require(slot.bytes == t.bytes, "inconsistent shared weight size");
+      names.push_back(name.c_str());
+      addresses.push_back(slot.address);
+      sizes.push_back(Align(t.bytes, 32));
+    }
+    std::cerr << "[chunk-runtime] prefill-weights graph=" << graph.name << " names=" << names.size()
+              << " new_bytes=" << uploaded_ - before << " pool_bytes=" << uploaded_
+              << " allocated_bytes=" << allocated_ << " unique_payloads=" << slots_.size() << '\n';
+  }
+
+ private:
+  static std::size_t Align(std::size_t size, std::size_t unit) { return (size + unit - 1) / unit * unit; }
+  struct Slot { void* address; std::size_t bytes; };
+  CleanupAudit& audit_;
+  std::vector<std::unique_ptr<Memory>> arenas_;
+  std::map<std::string, Slot> slots_;
+  std::size_t uploaded_ = 0, allocated_ = 0;
+};
+
 struct BoundIo {
   explicit BoundIo(CleanupAudit& audit) : audit(audit) {}
   CleanupAudit& audit;
@@ -292,6 +372,7 @@ struct Loaded {
   std::string name;
   std::uint32_t id = 0;
   bool loaded = false;
+  bool uses_external_weights = false;
   aclmdlDesc* desc = nullptr;
   std::array<std::unique_ptr<BoundIo>, 2> io;
   std::string state_name;
@@ -347,6 +428,7 @@ struct Loaded {
       const auto status = aclmdlUnload(id);
       audit.Check(status, "aclmdlUnload");
       if (status == ACL_SUCCESS) ++audit.released_models;
+      else if (uses_external_weights) audit.external_unload_failed = true;
       std::cerr << "[chunk-runtime] unload graph=" << name
                 << " model_id=" << id << " status=" << status << '\n';
     }
@@ -361,7 +443,7 @@ class AclChunkExecutor::Impl {
       : plan(ReadChunkPlan(path, mode)), plan_path(path), plan_sha256(Sha256File(path)),
         device_id(device), share_workspace(share_workspace), workspace_pages(pages) {
     Require(device >= 0, "negative device ID");
-    if (!batch_lengths.empty() && plan.graphs.count("target_prefill128")) {
+    if (!plan.all_prefills_resident && !batch_lengths.empty() && plan.graphs.count("target_prefill128")) {
       for (const auto& gear : kPrefillGears) unused_prefills.insert(gear.role);
       for (auto length : batch_lengths) {
         auto pages = (length + 63) / 64;
@@ -415,9 +497,12 @@ class AclChunkExecutor::Impl {
     }
     std::vector<const ChunkGraph*> selected;
     for (const auto& graph : expanded) selected.push_back(&graph);
+    const bool shared_prefill = std::any_of(selected.begin(), selected.end(), [](const auto* graph) {
+      return !graph->external_weights.empty();
+    });
     std::cerr << "[chunk-runtime] model-memory mode=" << mode
               << " selected_models=" << selected.size()
-              << " weights=independent_per_om\n";
+              << " weights=" << (shared_prefill ? "shared_prefill_external" : "independent_per_om") << '\n';
     LogDeviceMemory("before_models");
     // Query every selected OM before any is loaded, so an OOM on an early
     // model does not hide the requirements of the remaining graphs.
@@ -480,6 +565,7 @@ class AclChunkExecutor::Impl {
     Check(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(mode change)");
     invalid = true;
     models.clear();
+    weight_pool.Clear();
     workspace.reset();
     memory.clear();
     LogDeviceMemory("after_mode_unload");
@@ -496,6 +582,7 @@ class AclChunkExecutor::Impl {
     if (stream) cleanup.Check(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream");
     models.clear();
     // Every model must be unloaded before its borrowed work memory is freed.
+    weight_pool.Clear();
     workspace.reset();
     memory.clear();
     if (device_set) LogDeviceMemory("after_release");
@@ -565,13 +652,17 @@ class AclChunkExecutor::Impl {
     std::cerr << "[chunk-runtime] load graph=" << graph.name
               << " model=" << std::quoted(graph.model.string()) << '\n';
     LogDeviceMemory("before_load", graph.name);
-    // Call() uses one stream and synchronizes every execute. Temporary work
-    // memory can therefore be shared; weights keep independent GE ownership.
-    const auto* operation = workspace ? "aclmdlLoadFromFileWithMem" : "aclmdlLoadFromFile";
-    const auto status = workspace
-        ? aclmdlLoadFromFileWithMem(graph.model.c_str(), &model.id,
-                                   workspace->device, workspace->bytes, nullptr, 0)
-        : aclmdlLoadFromFile(graph.model.c_str(), &model.id);
+    std::vector<const char*> names;
+    std::vector<void*> addresses;
+    std::vector<std::size_t> sizes;
+    if (!graph.external_weights.empty()) {
+      weight_pool.Prepare(graph, names, addresses, sizes);
+      LogDeviceMemory("after_weight_upload", graph.name);
+    }
+    std::string operation;
+    const auto status = LoadWithExternalWeights(graph.model.c_str(), workspace ? workspace->device : nullptr,
+        workspace ? workspace->bytes : 0, names.size(), names.data(), addresses.data(), sizes.data(),
+        &model.id, operation);
     if (status != ACL_SUCCESS) {
       LogDeviceMemory("load_failed", graph.name);
       throw std::runtime_error(
@@ -582,6 +673,8 @@ class AclChunkExecutor::Impl {
           "; this model's I/O buffers have not been allocated and it has not executed");
     }
     model.loaded = true;
+    model.uses_external_weights = !names.empty();
+    if (!names.empty()) LogDeviceMemory("after_external_load", graph.name);
     model.desc = aclmdlCreateDesc();
     Require(model.desc != nullptr, "aclmdlCreateDesc returned null");
     Check(aclmdlGetDesc(model.desc, model.id), "aclmdlGetDesc");
@@ -791,7 +884,8 @@ class AclChunkExecutor::Impl {
     return {values, values + mem.bytes / 8};
   }
 
-  std::int64_t Prefill(const std::vector<std::int64_t>& ids, bool draft) {
+  std::int64_t Prefill(const std::vector<std::int64_t>& ids, bool draft,
+                       std::vector<std::int64_t>* actual_gears = nullptr) {
     Healthy();
     Require(cursor == 0 && pending == 0, "prefill needs a fresh request");
     std::int64_t token = 0;
@@ -804,6 +898,7 @@ class AclChunkExecutor::Impl {
       });
       Require(selected != std::end(kPrefillGears), "no resident Prefill graph for this request");
       const auto pages = selected->pages;
+      if (actual_gears) actual_gears->push_back(static_cast<std::int64_t>(pages * 64));
       const auto rows = std::min(pages * 64, remaining);
       const std::string body = selected->role;
       Inputs(body,
@@ -852,6 +947,25 @@ class AclChunkExecutor::Impl {
       }
     }
     return token;
+  }
+  std::string CheckPrefillPrefix(const std::vector<std::int64_t>& ids, std::int64_t padding) {
+    Require(!ids.empty() && ids.size() <= plan.capacity, "invalid diagnostic prefix length");
+    Reset(padding);
+    std::vector<std::int64_t> actual;
+    const auto anchor = Prefill(ids, true, &actual);
+    std::map<std::string, std::string> hashes;
+    std::string host;
+    for (const auto& [key, mem] : memory) {
+      if (key != "features" && key != "prefill_head_input" &&
+          !(State(mem->spec.name) && key == mem->spec.name + ".current")) continue;
+      host.resize(mem->bytes);
+      Check(aclrtMemcpy(host.data(), host.size(), mem->device, mem->bytes, ACL_MEMCPY_DEVICE_TO_HOST),
+            "aclrtMemcpy(committed Prefill check)");
+      hashes.emplace(key, Sha256(host));
+    }
+    LogDeviceMemory("after_prefix_check", "all");
+    return "{\"anchor\":" + std::to_string(anchor) + ",\"gears\":" + DebugTokens(actual) +
+           ",\"sha256\":" + DebugMap(hashes) + "}";
   }
   void PrepareDraft(std::int64_t anchor, std::size_t proposal_count) {
     Healthy();
@@ -1302,6 +1416,7 @@ class AclChunkExecutor::Impl {
   aclrtContext context = nullptr;
   aclrtStream stream = nullptr;
   CleanupAudit cleanup;
+  PrefillWeightPool weight_pool{cleanup};
   std::unique_ptr<Memory> workspace;
   std::map<std::string, std::unique_ptr<Loaded>> models;
   std::map<std::string, std::unique_ptr<Memory>> memory;
@@ -1342,6 +1457,12 @@ void AclChunkExecutor::Synchronize() {
 }
 std::size_t AclChunkExecutor::sequence_length() const noexcept {
   return impl_->plan.capacity;
+}
+void AclChunkExecutor::SamplePromptMemory(const std::string& prompt) const {
+  LogDeviceMemory("after_prompt", prompt);
+}
+std::string AclChunkExecutor::CheckPrefillPrefix(const std::vector<std::int64_t>& ids, std::int64_t pad) {
+  return impl_->CheckPrefillPrefix(ids, pad);
 }
 std::int64_t AclChunkExecutor::vocabulary_size() const noexcept {
   return impl_->plan.vocabulary;
