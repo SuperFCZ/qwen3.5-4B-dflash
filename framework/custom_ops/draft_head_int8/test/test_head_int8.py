@@ -2,6 +2,7 @@
 # ruff: noqa: E402 -- run directly in the board experiment's module layout.
 
 import copy
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -312,6 +313,8 @@ def test_real_evaluation_protocol_full_margins_and_three_timing_passes(tmp_path,
         audit_blocks=[0, 3],
         model={},
     )
+    spec = json.loads(json.dumps(spec))
+    assert isinstance(spec["shape"], list)
     refs = {}
     for key in modes:
         d = tmp_path / ("audit-" + key)

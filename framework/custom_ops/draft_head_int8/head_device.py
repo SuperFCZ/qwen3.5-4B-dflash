@@ -97,9 +97,16 @@ def basis(rows, k):
     return x, cols
 
 
+def hidden_tensor(spec):
+    dims = tuple(spec["shape"])
+    require(len(dims) == 3 and all(type(n) is int and n > 0 for n in dims), "invalid hidden corpus shape")
+    require(Path(spec["hidden"]).stat().st_size == 2 * math.prod(dims), "wrong FP16 hidden corpus size")
+    return np.memmap(spec["hidden"], "<f2", mode="r", shape=dims)
+
+
 def audit(spec, d):
     mode = spec["mode"]
-    x = np.memmap(spec["hidden"], "<f2", mode="r", shape=spec["shape"])
+    x = hidden_tensor(spec)
     num, rows, k = x.shape
     n = spec["n"]
     w = np.memmap(spec["fp16"], "<f2", mode="r", shape=(n, k))
@@ -164,7 +171,7 @@ def distribution(samples):
 
 
 def paired(spec, d):
-    x = np.memmap(spec["hidden"], "<f2", mode="r", shape=spec["shape"])
+    x = hidden_tensor(spec)
     expected = {m: np.load(v, mmap_mode="r") for m, v in spec["audit_ids"].items()}
     names = list(spec["models"])
     ids = {m: np.full(x.shape[:2], -1, "<i8") for m in names}
