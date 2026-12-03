@@ -241,33 +241,24 @@ class Head:
             for i, (cols, wp, sp) in enumerate(blocks):
                 tag = f"p{i}_"
                 storage = [k // 32, cols // 16, 16, 32]
-                if mode == "w8a16":
-                    require(len(blocks) == 1, "offline full-vocabulary NZ shape")
-                    dst = self.add(tag + "nz", "Const", [], [("y", 3, storage)])
-                else:
-                    w = self.file(tag + "int8", wp, 3, [cols, k])
-                    dst = self.add(
-                        tag + "nz",
-                        "TransData",
-                        [("src", w)],
-                        [("dst", 3, storage)],
-                        {
-                            "src_format": ("s", b"ND"),
-                            "dst_format": ("s", b"FRACTAL_NZ"),
-                            "src_subformat": ("i", 0),
-                            "dst_subformat": ("i", 0),
-                            "groups": ("i", 1),
-                        },
-                    )
-                physical = self.nodes[-1].output_desc[0]
+                # Each shard uses the identical locked physical NZ Const descriptor that the
+                # M=16 full-width operator accepted before imposing its N <= 65535 limit.
+                dst = self.add(tag + "nz", "Const", [], [("y", 3, storage)])
+                nz = self.nodes[-1]
+                physical = nz.output_desc[0]
                 physical.layout = "FRACTAL_NZ"
                 physical.attr["format_for_int"].i = 29
                 physical.attr["origin_shape"].list.i[:] = [cols, k]
+                nz.attr["_out_shape_locked"].b = True
+                nz.attr["value"].t.desc.CopyFrom(physical)
                 if mode == "w8a16":
-                    nz = self.nodes[-1]
-                    nz.attr["_out_shape_locked"].b = True
-                    nz.attr["value"].t.desc.CopyFrom(physical)
+                    require(len(blocks) == 1, "offline full-vocabulary NZ shape")
                     nz.attr["value"].t.data = c.verify(f["nz"]).read_bytes()
+                else:
+                    from head_layout import nz_bytes
+
+                    weight = np.memmap(wp, np.int8, mode="r", shape=(cols, k))
+                    nz.attr["value"].t.data = nz_bytes(weight)
                 s = self.file(tag + "scale", sp, 2, [cols])
                 y = self.add(
                     tag + "weight_only",
@@ -305,22 +296,28 @@ class Head:
                 )
             )
         else:
-            require(mode in ("w8a8", "w8a8-kn") and templates is not None, "unknown Head variant")
+            require(
+                mode in ("w8a8", "w8a8-kn", "w8a8-native", "w8a8-bank") and templates is not None,
+                "unknown Head variant",
+            )
             dq, mm = templates
             x3 = self.reshape("x3", x, [1, m, k])
             q = self.add(
                 "dynamic_quant", DQ, [("x", x3)], [("y", 3, [1, m, k]), ("scale", 1, [1, m])], template=dq
             )
             sx = self.reshape("row_scales", q[:-1] + "1", [m])
-            w = self.file("native_int8", f["kn" if mode == "w8a8-kn" else "nz"]["path"], 3, [k, n])
             s = self.file("native_scale", f["scalar"]["path"], 1, [1])
-            args = [
-                (name, v)
-                for name, v in zip(
-                    ("x1", "x2", "scale", "offset", "bias", "pertoken_scale"), (q, w, s, "", "", sx)
+            if mode == "w8a8-bank":
+                from head_layout import bank_logits
+
+                scaled = bank_logits(self, q, sx, s, packed["banks"])
+            else:
+                source = {"w8a8": "nz", "w8a8-kn": "kn", "w8a8-native": "native"}[mode]
+                w = self.file("native_int8", f[source]["path"], 3, [k, n])
+                args = list(
+                    zip(("x1", "x2", "scale", "offset", "bias", "pertoken_scale"), (q, w, s, "", "", sx))
                 )
-            ]
-            scaled = self.add("native_projection", MM, args, [("y", 2, [1, m, n])], template=mm)
+                scaled = self.add("native_projection", MM, args, [("y", 2, [1, m, n])], template=mm)
             matrix = self.reshape("native_2d", scaled, [m, n])
             ratio = self.file("column_ratio", f["ratio"]["path"], 2, [n])
             value = self.add("column_scale", "Mul", [("x1", matrix), ("x2", ratio)], [("y", 2, [m, n])])

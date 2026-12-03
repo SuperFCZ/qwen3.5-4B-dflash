@@ -145,15 +145,19 @@ def engine(n):
 
 def head_binding(model, mode, a):
     if mode.startswith("w8a8"):
-        kinds = {DQ, MM}
+        projection = "TargetGateUpPanel" if mode == "w8a8-bank" else MM
+        kinds = {DQ, projection}
         head = compiled_nodes(model, kinds)
         old = compiled_nodes(dict(dump=a["target_dump"]), kinds)
         for typ in kinds:
             nodes = [n for n in head if n["type"] == typ]
             require(
-                len(nodes) == 1
-                and any(engine(nodes[0]) == engine(o) for o in old if o["type"] == typ)
-                and engine(nodes[0]).get("_ge_attr_op_kernel_lib_name") == "AIcoreEngine",
+                len(nodes) == (14 if typ == "TargetGateUpPanel" else 1)
+                and all(
+                    any(engine(v) == engine(o) for o in old if o["type"] == typ)
+                    and engine(v).get("_ge_attr_op_kernel_lib_name") == "AIcoreEngine"
+                    for v in nodes
+                ),
                 "different or missing native Target Head provider at " + typ,
             )
     elif mode.startswith("w8a16"):
@@ -177,6 +181,28 @@ def head_binding(model, mode, a):
     return {n["name"]: dict(type=n["type"], provider=engine(n)) for n in head}
 
 
+def head_env(a, mode):
+    if mode != "w8a8-bank":
+        return a["env"]
+    if "verify_panel_provider" not in a:
+        nodes = compiled_nodes(dict(dump=a["target_dump"]), {"TargetGateUpPanel"})
+        paths = {engine(n).get("custom_op_file_path") for n in nodes} - {None, ""}
+        root = Path(a["target"]["path"]).parents[1]
+        receipt = Stages(root, root).completed("atc-verify")
+        provider = Path(receipt["contract"]["inputs"][4]).resolve(strict=True)
+        require(
+            len(nodes) == 32 and all(Path(p).resolve() == provider for p in paths),
+            "M16 Verify Gate/Up provider differs from its compiled receipt",
+        )
+        a["verify_panel_provider"] = str(provider)
+    return dict(
+        a["env"],
+        ASCEND_CUSTOM_OPP_PATH=os.pathsep.join(
+            [a["verify_panel_provider"], a["env"]["ASCEND_CUSTOM_OPP_PATH"]]
+        ),
+    )
+
+
 def full(d, a, g, mode, packed, parts):
     graph = a["drafts"][g]["graph"]
     old = a["drafts"][g]["audit"]
@@ -186,11 +212,10 @@ def full(d, a, g, mode, packed, parts):
     path.write_bytes(m.SerializeToString(deterministic=True))
     del m
     air = c.identity(path)
+    env = head_env(a, mode)
     e = dict(
-        a["env"],
-        ASCEND_CUSTOM_OPP_PATH=os.pathsep.join(
-            [a["drafts"][g]["provider"], a["env"]["ASCEND_CUSTOM_OPP_PATH"]]
-        ),
+        env,
+        ASCEND_CUSTOM_OPP_PATH=os.pathsep.join([a["drafts"][g]["provider"], env["ASCEND_CUSTOM_OPP_PATH"]]),
     )
     result = compile_candidate(d, dict(air=air), Path(os.environ["CANN_ROOT"]), e)
     known = {v["source_node"]: v for v in old["inventory"].values()}
@@ -240,7 +265,7 @@ def head_only(d, a, mode, packed, parts, audit, oracle=None):
     f = d / "head.air"
     f.write_bytes(graph.SerializeToString(deterministic=True))
     del graph
-    mod = compile_om(d, dict(air=c.identity(f), abi=abi), c.verify(a["atc"]), a["env"], dump=True)
+    mod = compile_om(d, dict(air=c.identity(f), abi=abi), c.verify(a["atc"]), head_env(a, mode), dump=True)
     return dict(mod, head=head_binding(mod, mode, a))
 
 

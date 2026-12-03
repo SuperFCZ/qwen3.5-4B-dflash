@@ -127,6 +127,26 @@ def evaluate(model, x):
             v = ((acc.astype("f4") * sw).astype("f2") * s.reshape(1, -1, 1).astype("f2")).astype("f2")
         elif typ == "Mul":
             v = args[0] * args[1]
+        elif typ == "Transpose":
+            v = args[0].transpose(tuple(args[1])).copy()
+        elif typ == "TargetGateUpPanel":
+            act, weight, scale, sg, su = args
+            act = act.transpose(1, 0, 2).reshape(act.shape[1], -1).astype("i4")
+            tile = weight.shape[1] * 32
+            nk = (
+                weight.reshape(-1, act.shape[1] // 32, tile // 16, 16, 32)
+                .transpose(0, 2, 3, 1, 4)
+                .reshape(-1, act.shape[1])
+            )
+            b0, b1 = np.split(nk, 2)
+
+            def project(b, s):
+                return (((act @ b.T.astype("i4")).astype("f4") * s).astype("f2") * scale.astype("f2")[:, None])[
+                    None
+                ]
+
+            v = project(b0, sg)
+            tab[p.name + ":1"] = project(b1, su)
         elif typ == "ArgMaxV2":
             v = np.argmax(args[0], axis=int(args[1])).astype("i4")
         elif typ == "Cast":
@@ -366,3 +386,77 @@ def test_draft_and_verify_airs_loaded_separately_can_copy_native_template(tmp_pa
     assert matmul.input_desc[4].attr["slot"].s == b"bias" and list(matmul.input[3:5]) == ["", ""]
     dq.attr["template_attribute"].s = b"changed"
     assert original.attr["template_attribute"].s == b"from-verify"
+
+
+@pytest.mark.parametrize("widths", [[128, 80, 144, 32], [208, 176], [384], [16] * 24])
+def test_infer_variable_nz_panels_from_observed_codes(widths):
+    from head_layout import discover_panels, nz_bytes
+
+    k, n = 160, sum(widths)
+    row, ix = basis(15, k)
+    rng = np.random.default_rng(3091)
+    reference = rng.integers(-125, 126, (n, k), np.int8)
+    raw = np.frombuffer(nz_bytes(reference), np.int8)
+    pieces = []
+    pos = 0
+    for width in widths:
+        a = (
+            raw[pos * k : (pos + width) * k]
+            .reshape(k // 32, width // 16, 16, 32)
+            .transpose(1, 2, 0, 3)
+            .reshape(width, k)
+        )
+        pieces.append(a)
+        pos += width
+    y = np.concatenate(pieces)[:, ix].T
+    assert discover_panels(raw, y, ix, k) == widths
+    bad = y.copy()
+    bad[-1, -1] = 127
+    with pytest.raises(ValueError, match="no verified"):
+        discover_panels(raw, bad, ix, k)
+
+
+@pytest.mark.parametrize("half", [32, 96, 160])
+def test_cube_banks_cover_the_full_vocab_and_ignore_padded_output(tmp_path, half):
+    from head_layout import bank_weights
+
+    m, abi, w, f, native = graph(tmp_path)
+    d = tmp_path / "pack"
+    d.mkdir()
+    p = quantize(d, f, *w.shape)
+    p["banks"] = bank_weights(d, p, half=half, tile=32)
+    graph_, public = standalone(m, "w8a8-bank", p, native, audit=True)
+    x, idx = basis(15, w.shape[1])
+    ids, y = evaluate(graph_, x)
+    q = np.fromfile(p["files"]["nk"]["path"], np.int8).reshape(w.shape)
+    scales = np.fromfile(p["files"]["scale"]["path"], "<f2")
+    e = x.astype("f4") @ (q.astype("f4") * scales[:, None]).T
+    assert y.shape == (15, len(w)) and np.allclose(y, e, atol=2**-14, rtol=0.006)
+    assert np.array_equal(ids[0], np.argmax(y, axis=1))
+    assert sum(v.type == "DynamicQuant" for v in graph_.graph[0].op) == 1
+
+
+def test_calibrated_payload_roundtrip_all_k_and_vocabulary_rows(tmp_path):
+    import head_layout
+
+    n, k = 384, 160
+    q = np.random.default_rng(341).integers(-127, 128, (n, k), dtype=np.int8)
+    src = tmp_path / "NK"
+    q.tofile(src)
+    widths = [144, 96, 144]
+
+    def probe(args, env, folder, name):
+        c.write(folder / "layout.json", dict(widths=widths))
+
+    result = head_layout.calibrate(tmp_path, {}, dict(shape=[n, k], files={"nk": c.identity(src)}), probe, {})
+    raw = np.fromfile(c.verify(result["file"]), np.int8)
+    start = 0
+    for width in widths:
+        actual = (
+            raw[start * k : (start + width) * k]
+            .reshape(k // 32, width // 16, 16, 32)
+            .transpose(1, 2, 0, 3)
+            .reshape(width, k)
+        )
+        assert np.array_equal(actual, q[start : start + width])
+        start += width

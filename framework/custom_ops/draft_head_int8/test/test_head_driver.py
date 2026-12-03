@@ -103,7 +103,10 @@ def test_archive_follows_both_original_draft_packages_and_exact_four_gear_plan(t
 
 
 @pytest.mark.parametrize("fail_a16", [False, True])
-def test_command_measures_valid_physical_heads_and_excludes_dense_oracle(tmp_path, monkeypatch, fail_a16):
+@pytest.mark.parametrize("unmapped", [False, True])
+def test_command_measures_valid_physical_heads_and_excludes_dense_oracle(
+    tmp_path, monkeypatch, fail_a16, unmapped
+):
     base = tmp_path / "prefill-four-test"
     snap = tmp_path / "draft-call-gap-test"
     out = tmp_path / "out"
@@ -156,6 +159,14 @@ def test_command_measures_valid_physical_heads_and_excludes_dense_oracle(tmp_pat
     calls = json_record(tmp_path / "calls", [dict(prompt="p", accepted=1)])
     monkeypatch.setattr(driver, "capture_corpus", lambda *x: dict(hidden=f, calls=calls))
 
+    def mapping(*args):
+        if unmapped:
+            raise ValueError("unsupported panel layout")
+        return dict(file=f, widths=[128], witness=f)
+
+    monkeypatch.setattr(driver, "calibrate", mapping)
+    monkeypatch.setattr(driver, "bank_weights", lambda *a: dict(banks=[], half=9216, tile=128))
+
     def head(d, a, mode, *args):
         if fail_a16 and mode.startswith("w8a16"):
             raise ValueError("unavailable kernel")
@@ -203,6 +214,6 @@ def test_command_measures_valid_physical_heads_and_excludes_dense_oracle(tmp_pat
         driver.run(out, SimpleNamespace(from_run=base.name, snapshot_run=snap.name, resume=None), state)
         == "MEASURED_DRAFT_HEAD"
     )
-    expected = ["w8a8"] if fail_a16 else ["w8a8", "w8a16"]
+    expected = ["w8a8-bank" if unmapped else "w8a8-native"] + ([] if fail_a16 else ["w8a16-split"])
     assert state["selected_for_generation"] == expected and set(state["full"]) == set(expected)
     assert paths == ["generation-fp16", *("generation-" + x for x in expected)]

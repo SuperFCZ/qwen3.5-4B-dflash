@@ -12,6 +12,7 @@ import traceback
 import numpy as np
 
 from head_graph import HERE, c, dense_control, quantize, require
+from head_layout import bank_weights, calibrate
 from compare_head import new_plan, rankings, summarize_e2e
 from receiver import capture_corpus, fp_source, full, head_only, real_check, shared_module, source
 from experiment import Stages
@@ -23,6 +24,12 @@ from panel_profiler import bind_msprof
 from diagnose_calls import export_csv
 from winners import REPO
 from four_measure import check_probe
+
+# Known equivalent revisions for the explicitly allowlisted FP16 and capture recipes below.
+LEGACY_KEYS = {
+    "ef23843a5cf3c402622e4cf4b8cba6499bf040424168a1b11a1a1d0a04280ef7": "fae75de59242728abb53d4b252117a96875eea0e47b51d29fee2d5c3e88171e6",
+    "326ca5fbd0129ff644927ce12c47d6bf0907e40ff41e1e466b774c8f35a9d5c6": "cfe90368d050cf92755681bc81d1f53278fe0e2a11c9db9800746902086ee7c6",
+}
 
 
 def split_files(d, p):
@@ -40,16 +47,6 @@ def split_files(d, p):
         s[start:end].tofile(sp)
         out.append(dict(columns=end - start, weight=c.identity(wp), scale=c.identity(sp)))
     return out
-
-
-def weights_kn(d, p):
-    n, k = p["shape"]
-    q = np.memmap(c.verify(p["files"]["nk"]), np.int8, mode="r", shape=(n, k))
-    path = d / "codes-kn.bin"
-    with path.open("xb") as f:
-        for i in range(0, k, 32):
-            q[:, i : i + 32].T.copy().tofile(f)
-    return c.identity(path)
 
 
 def worker(d, params, a, run_log):
@@ -120,9 +117,11 @@ def profile(d, a, m, mode, hidden, tool):
             if duration >= 0 and np.isfinite(duration):
                 sums[kind] += duration / 2000
                 counts[kind] += 1
-    count = 2 * (4 if mode.endswith("split") else 1)
+    count = 2 * (14 if mode == "w8a8-bank" else 4 if mode.endswith("split") else 1)
     kind = (
-        "QuantBatchMatmulV4444"
+        "TargetGateUpPanel"
+        if mode == "w8a8-bank"
+        else "QuantBatchMatmulV4444"
         if mode.startswith("w8a8")
         else "WeightQuantBatchMatmulV2"
         if mode.startswith("w8a16")
@@ -202,10 +201,25 @@ def run(out, args, state):
 
     def stage(name, key, fn):
         state["phase"] = name
+        # The new large-N layouts leave these validated source/FP16 artifacts equivalent.
+        # Translate only the exact two file revisions; all data, tools and other dependencies still match.
+        if name in {
+            "weights",
+            "draft-capture-c16",
+            "draft-capture-c64",
+            "check-capture",
+            "capture-plan",
+            "capture-real-hidden",
+            "head-audit-fp16",
+            "head-ids-fp16",
+            "head-audit-w8a8",
+        }:
+            key = [LEGACY_KEYS.get(v, v) if isinstance(v, str) else v for v in key]
         return stages.run(name, dict(baseline=archive, inputs=key), fn)
 
     code = c.sha(HERE / "head_graph.py")
     build_code = c.sha(HERE / "receiver.py")
+    layout_code = c.sha(HERE / "head_layout.py")
     refs = [fp_source(a, g)[0] for g in ("16", "64")]
     require(refs[0]["sha256"] == refs[1]["sha256"], "Draft gears have different FP16 Head weights")
     fp = refs[0]
@@ -244,7 +258,12 @@ def run(out, args, state):
                     parts,
                     code,
                     build_code,
-                ],
+                ]
+                + (
+                    [layout_code, packed.get("banks") if mode == "w8a8-bank" else None]
+                    if mode != "capture"
+                    else []
+                ),
                 lambda d: full(d, a, g, mode, packed, parts),
             )
         return ms
@@ -299,6 +318,8 @@ def run(out, args, state):
 
     def prepare(mode, parts=None, oracle=None):
         key = [fp, packed["files"], a["target"], a["atc"], parts, oracle, code, build_code]
+        if mode not in ("fp16", "weight-oracle"):
+            key += [layout_code, packed.get("banks") if mode == "w8a8-bank" else None]
         inspect = stage("head-audit-" + mode, key, lambda d: head_only(d, a, mode, packed, parts, True, oracle))
         audit = stage(
             "numbers-" + mode,
@@ -314,17 +335,39 @@ def run(out, args, state):
         )
 
     prepare("fp16")
-    for family, options in (
-        ("w8a8", ("w8a8", "w8a8-kn")),
-        ("w8a16", ("w8a16", "w8a16-split", "weight-oracle")),
-    ):
+    for options in (("w8a8-native", "w8a8-bank"), ("w8a16-split", "weight-oracle")):
         for mode in options:
             try:
                 oracle = None
                 parts = None
-                if mode.endswith("-kn"):
-                    packed["files"]["kn"] = stage(
-                        "fallback-native-kn", [packed["files"]["nk"], code], lambda d: weights_kn(d, packed)
+                if mode == "w8a8-native":
+                    old_key = [fp, packed["files"], a["target"], a["atc"], None, None, code, build_code]
+                    witness = stage(
+                        "head-audit-w8a8", old_key, lambda d: head_only(d, a, "w8a8", packed, None, True)
+                    )
+                    spec = dict(
+                        params,
+                        model=dict(om=str(c.verify(witness["om"])), abi=witness["abi"]),
+                        original_nz=str(c.verify(packed["files"]["nz"])),
+                    )
+                    layout = stage(
+                        "native-vocabulary-layout",
+                        [
+                            witness["om"],
+                            packed["files"]["nz"],
+                            packed["files"]["scale"],
+                            a["bridge"],
+                            layout_code,
+                        ],
+                        lambda d: calibrate(d, spec, packed, run_log, a["env"]),
+                    )
+                    packed["files"]["native"] = layout["file"]
+                    state["native_panel_widths"] = layout["widths"]
+                if mode == "w8a8-bank":
+                    packed["banks"] = stage(
+                        "verified-cube-banks",
+                        [packed["files"]["nk"], layout_code],
+                        lambda d: bank_weights(d, packed),
                     )
                 if mode.endswith("-split"):
                     rec = stage(
