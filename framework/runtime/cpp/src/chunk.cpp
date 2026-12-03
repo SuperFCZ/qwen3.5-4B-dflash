@@ -50,15 +50,22 @@ void ValidateContextPrefill(const ChunkGraph& context, const ChunkGraph& draft) 
   const auto same = [](const TensorSpec& a, const TensorSpec& b) {
     return a.name == b.name && a.dtype == b.dtype && a.shape == b.shape;
   };
+  const bool capture = !draft.outputs.empty() && draft.outputs.back().name == "draft_head_hidden";
+  if (capture) {
+    const auto& h = draft.outputs.back();
+    Require(h.dtype == "float16" && h.shape.size() == 2 && h.shape[0] == 15 && h.shape[1] > 0,
+            "invalid diagnostic Draft Head output");
+  }
+  const auto public_outputs = draft.outputs.size() - static_cast<std::size_t>(capture);
   Require(!draft.static_model64.empty() && draft.inputs.size() >= 7 &&
-              draft.inputs.size() == draft.outputs.size() + 4 &&
+              draft.inputs.size() == public_outputs + 4 &&
               draft.inputs[0].name == "features" && draft.inputs[0].shape.size() == 3 &&
               draft.inputs[0].shape[1] == 64 && draft.inputs[1].name == "start_position" &&
               draft.inputs[2].name == "valid_rows" && draft.inputs[3].name == "anchor" &&
               draft.inputs[4].name == "proposal_count" && draft.outputs[0].name == "draft_top1",
           "context-only Prefill needs the static Draft feature, controls and KV ABI");
   Require(context.inputs.size() == draft.inputs.size() - 2 &&
-              context.outputs.size() == draft.outputs.size() - 1 &&
+              context.outputs.size() == public_outputs - 1 &&
               std::equal(context.inputs.begin(), context.inputs.begin() + 3, draft.inputs.begin(), same) &&
               std::equal(context.inputs.begin() + 3, context.inputs.end(), draft.inputs.begin() + 5, same) &&
               std::equal(context.outputs.begin(), context.outputs.end(), draft.outputs.begin() + 1, same) &&

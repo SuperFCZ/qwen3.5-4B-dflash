@@ -1,0 +1,13 @@
+# Full-vocabulary INT8 Draft Head on Ascend 310P3
+
+~~~bash
+bash framework/custom_ops/draft_head_int8/run.sh --from-run prefill-four-Rvoa5Q
+~~~
+
+This experiment changes the proposal Head of the two Draft OMs. It preserves the FP16 input embedding, normalization, ten published KV buffers, full vocabulary, proposal-count mask, greedy Target Verify and the four shared-weight Target Prefill bodies. Use `--resume draft-head-int8-RUN` to reuse completed stages. The default frozen C16 and C64 input/output snapshots are from `draft-call-gap-6BOG6h`; their Draft hashes must match the generation plan.
+
+Symmetric INT8 codes use one FP16 scale per vocabulary row, computed from the deployed FP16 table. W8A16 uses the built-in weight-only matmul with offline NZ weights. An alternate four-panel implementation can be checked if the full-width primitive is unavailable. W8A8 uses the measured Target DynamicQuant and QuantBatchMatmulV4444 frontend on padded M16. A power-of-two native scalar dequant and a final per-column FP16 multiplier express the same row scales while bounding the intermediate accumulator conversion. Both paths return only the original 15 rows. A dequantized FP16 weight table is a numerical control if compressed W8A16 is unavailable.
+
+A diagnostic pair of OMs also exports the exact FP16 tensor consumed by the original vocabulary matmul. One traced generation per archived prompt collects every real proposal block. The run checks proposal IDs and boundaries against the trace. Fixed-hidden tests cover one-hot probes across K32 and N16 boundaries, sampled-column reference logits, all offered Top-1 IDs, the earliest changed proposal, and how often it interrupts an accepted prefix. Each ids-only head is measured with a colocated FP16 control in rotating order across the real corpus. Three timed passes follow warmup. Copies, output checks and poison are outside Execute+Sync. Separate msprof captures record device task times.
+
+Each validated physical INT8 path is rebuilt in both full Draft gears. The runner checks the 26 original body executables, complete frozen KV outputs, unused proposal slots, and agreement with the standalone quantized Head on the same hidden rows. Independent full-generation runs use precisely the archived 20 mixed prompts, nine resident OMs, K15, one warmup, three measurements and the same runner as the four-gear baseline. The report includes a freshly measured FP16 control, comparisons to the archived run, throughput, request P95, emitted tokens, rounds, accepted/proposed counts, output and trace differences. Device reports, hidden data and weights stay in the server run directory.

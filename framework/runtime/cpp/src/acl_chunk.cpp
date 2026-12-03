@@ -1364,10 +1364,20 @@ class AclChunkExecutor::Impl {
   std::vector<std::int64_t> Propose(std::int64_t anchor, std::size_t proposal_count) {
     PrepareDraft(anchor, proposal_count);
     Call("draft");
+    auto ids = Tokens("draft", "draft_top1");
+    if (head_rows.is_open()) {
+      const auto& h = *memory.at("draft.draft_head_hidden");
+      Require(h.host != nullptr, "missing diagnostic hidden readback");
+      head_rows.write(static_cast<const char*>(h.host), static_cast<std::streamsize>(h.bytes));
+      head_index << (feature_rows > 16 ? 64 : 16) << ' ' << feature_start << ' ' << feature_rows
+                 << ' ' << anchor << ' ' << proposal_count;
+      for (auto id : ids) head_index << ' ' << id;
+      head_index << '\n';
+    }
     Swap('d');
     draft_cursor = cursor;
     feature_rows = 0;
-    return Tokens("draft", "draft_top1");
+    return ids;
   }
   std::vector<std::int64_t> Verify(const std::vector<std::int64_t>& ids) {
     Healthy();
@@ -1406,6 +1416,7 @@ class AclChunkExecutor::Impl {
   }
 
   ChunkPlan plan;
+  std::ofstream head_rows, head_index;
   std::filesystem::path plan_path;
   std::string plan_sha256;
   int device_id;
@@ -1435,6 +1446,8 @@ AclChunkExecutor::AclChunkExecutor(const std::filesystem::path& plan, int device
     : impl_(std::make_unique<Impl>(plan, device, mode, share_workspace, pages, batch_lengths)) {}
 AclChunkExecutor::~AclChunkExecutor() = default;
 void AclChunkExecutor::Close() {
+  if (impl_->head_rows.is_open()) impl_->head_rows.close();
+  if (impl_->head_index.is_open()) impl_->head_index.close();
   impl_->Cleanup();
   if (impl_->cleanup.errors)
     throw std::runtime_error("chunk runner cleanup failed; see cleanup-error log");
@@ -1460,6 +1473,16 @@ std::size_t AclChunkExecutor::sequence_length() const noexcept {
 }
 void AclChunkExecutor::SamplePromptMemory(const std::string& prompt) const {
   LogDeviceMemory("after_prompt", prompt);
+}
+void AclChunkExecutor::StartDraftHeadCapture(const std::filesystem::path& directory) {
+  Require(impl_->plan.graphs.at("draft").outputs.back().name == "draft_head_hidden" &&
+              impl_->models.count("draft_static64") && !impl_->head_rows.is_open(),
+          "Draft Head capture requires diagnostic C16 and C64 OMs");
+  Require(std::filesystem::create_directory(directory), "Draft Head capture directory must be new");
+  impl_->head_rows.exceptions(std::ios::badbit | std::ios::failbit);
+  impl_->head_index.exceptions(std::ios::badbit | std::ios::failbit);
+  impl_->head_rows.open(directory / "hidden.fp16", std::ios::binary);
+  impl_->head_index.open(directory / "calls.txt");
 }
 std::string AclChunkExecutor::CheckPrefillPrefix(const std::vector<std::int64_t>& ids, std::int64_t pad) {
   return impl_->CheckPrefillPrefix(ids, pad);

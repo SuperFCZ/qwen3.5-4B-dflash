@@ -51,6 +51,7 @@ struct Arguments {
   std::size_t warmup = 3;
   std::size_t repetitions = 10;
   std::size_t check_prefill_prefix = 0;
+  std::filesystem::path capture_draft_head;
   bool trace_rounds = false;
   bool low_memory = false;
   std::size_t debug_draft_replay = 0;
@@ -88,6 +89,7 @@ void Usage(std::ostream& stream) {
          << "  --debug-draft-inputs PATH    reuse a previous replay's inputs directory\n";
   stream << "  --trace-rounds               record chunk proposals, verify and emitted tokens\n";
   stream << "  --check-prefill-prefix N     after a DFlash batch, compare gears and hash prefix states outside timing\n";
+  stream << "  --capture-draft-head PATH    save post-norm rows and proposal IDs from diagnostic Draft OMs\n";
   stream << "  --profile-stage STAGE       diagnostic prefill/decode (ordinary), prefill/draft/verify (dflash), or all\n"
          << "  --profile-mode MODE         ordinary or dflash; use tools/run_msprof.sh --profile-backend cpp\n"
          << "  --profile-output PATH       new raw msprof directory (controller owned)\n"
@@ -292,6 +294,11 @@ Arguments ParseArguments(int argc, char** argv) {
   result.warmup = static_cast<std::size_t>(warmup);
   result.repetitions = ParseSize(
       TakeOptional(&values, "repetitions", "10"), "repetitions");
+  result.capture_draft_head = TakeOptional(&values, "capture-draft-head", "");
+  if (!result.capture_draft_head.empty() &&
+      (result.model_kind != "chunk" || result.mode != "dflash" || result.prompt_batch.empty() ||
+       result.warmup != 0 || result.repetitions != 1 || !result.trace_rounds))
+    throw std::invalid_argument("Draft Head capture requires a traced DFlash chunk batch with 0 warmup and 1 repetition");
   const std::int64_t device_id = ParseInt64(
       TakeOptional(&values, "device-id", "0"), "device-id");
   if (device_id < 0) {
@@ -992,6 +999,8 @@ int main(int argc, char** argv) {
     options.eos_token_ids = arguments.eos_token_ids;
     options.trace_rounds = arguments.trace_rounds;
     if (!arguments.prompt_batch.empty()) {
+      if (!arguments.capture_draft_head.empty())
+        dynamic_cast<qwen35::dflash::AclChunkExecutor&>(*executor).StartDraftHeadCapture(arguments.capture_draft_head);
       return RunPromptBatch(arguments, *executor, options,
           std::chrono::duration<double, std::milli>(load_end - load_start).count()) ? 0 : 1;
     }

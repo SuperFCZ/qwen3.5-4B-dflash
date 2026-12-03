@@ -90,6 +90,7 @@ class AclChunkExecutor final : public ChunkExecutor {
   void LoadMode(const std::string& mode);
   void Synchronize();
   void SamplePromptMemory(const std::string& prompt) const;
+  void StartDraftHeadCapture(const std::filesystem::path& directory);
   std::string CheckPrefillPrefix(const std::vector<std::int64_t>& ids, std::int64_t pad);
   // Diagnostic only: snapshot OM inputs before a Draft capture window.
   std::map<std::string, std::string> DraftInputHashes(std::int64_t anchor,

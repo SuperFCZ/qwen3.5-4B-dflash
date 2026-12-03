@@ -213,6 +213,13 @@ aclError ExecuteChunk(const FixtureModel& model, const aclmdlDataset* input, acl
     }
     for (int i = 0; i < 15; ++i)
       proposals[i] = i < proposal_count ? (anchor + i + 1 + (i == accepted ? 7 : 0)) % 64 : 0;
+    if (out.count("draft_head_hidden")) {
+      const auto* h = out.at("draft_head_hidden");
+      if (h->size % (15 * sizeof(std::uint16_t))) return 66;
+      auto* data = static_cast<std::uint16_t*>(h->data);
+      for (std::size_t i = 0; i < h->size / sizeof(*data); ++i)
+        data[i] = static_cast<std::uint16_t>(0x3c00 + ((anchor + i + start) % 64));
+    }
     if ((variation == "draft_output" && profiled) ||
         (variation == "draft_input" && call_number == 2))
       proposals[0] = (proposals[0] + 7) % 64;
