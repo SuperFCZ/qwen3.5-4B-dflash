@@ -84,7 +84,8 @@ def evaluate(nodes, tab):
 def test_device_graph_exact_across_tiles_ties_and_max_id(selection):
     r, n = 15, 248320
     inputs = selector_fixture(r, n)
-    m, _ = selector_model(source(), r, n, selection=selection)
+    m, abi = selector_model(source(), r, n, selection=selection)
+    assert abi["outputs"] == [dict(name="shortlist", dtype="int64", shape=[r, TOP])]
     g = m.graph[0]
     out = evaluate(g.op, {"logits:0": inputs})[g.output[0]]
     ref = np.argsort(-inputs.astype("f4"), axis=1, kind="stable")[:, :TOP]

@@ -72,7 +72,7 @@ def check_selection(d, a, model):
     out, mutations = capture(
         d / "probe", c.verify(a["raw_runner"]), model, {"logits": c.identity(path)}, a["env"]
     )
-    ids = np.fromfile(c.verify(out["shortlist"]), "<i4").reshape(r, TOP)
+    ids = np.fromfile(c.verify(out["shortlist"]), "<i8").reshape(r, TOP)
     expected = np.argsort(-x.astype("f4"), axis=1, kind="stable")[:, :TOP]
     require(
         not mutations and np.array_equal(np.sort(ids, axis=1), np.sort(expected, axis=1)),

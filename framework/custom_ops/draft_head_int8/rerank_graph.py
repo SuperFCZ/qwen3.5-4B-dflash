@@ -208,16 +208,18 @@ def selector_model(source, rows, n, tile=TILE, selection="topk"):
     g.input.append("logits:0")
     b = Rerank(cls, "logits:0", rows, n, n, selection=selection)
     ids = b.shortlist("logits:0", tile)
+    # The archived guarded replay runner accepts INT64 token ports.
+    ids = b.add("rr_probe_ids", "Cast", [("x", ids)], [("y", 8, [rows, TOP])], {"dst_type": ("i", 9)})
     g.op.extend(b.nodes)
     net = g.op.add(name="NetOutput", type="NetOutput")
     net.input.append(ids)
-    nd_desc(net.input_desc.add(), "shortlist", 7, [rows, TOP])
+    nd_desc(net.input_desc.add(), "shortlist", 8, [rows, TOP])
     g.output.append(ids)
     finish(net)
     for i, op in enumerate(g.op):
         op.id = i
     return model, dict(
-        inputs=[spec("logits", "float16", [rows, n])], outputs=[spec("shortlist", "int32", [rows, TOP])]
+        inputs=[spec("logits", "float16", [rows, n])], outputs=[spec("shortlist", "int64", [rows, TOP])]
     )
 
 
