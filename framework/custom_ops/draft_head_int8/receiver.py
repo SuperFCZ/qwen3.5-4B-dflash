@@ -205,13 +205,17 @@ def head_env(a, mode):
 
 def full(d, a, g, mode, packed, parts):
     graph = a["drafts"][g]["graph"]
-    old = a["drafts"][g]["audit"]
     m = load_model(a["desc"], graph["air"])
     abi = integrated(m, graph["abi"], mode, packed, template(a) if mode.startswith("w8a8") else None, parts)
     path = d / "draft.air"
     path.write_bytes(m.SerializeToString(deterministic=True))
     del m
     air = c.identity(path)
+    return compile_body(d, a, g, mode, air, abi)
+
+
+def compile_body(d, a, g, mode, air, abi):
+    old = a["drafts"][g]["audit"]
     env = head_env(a, mode)
     e = dict(
         env,

@@ -11,3 +11,13 @@ Symmetric INT8 codes use one FP16 scale per vocabulary row, computed from the de
 A diagnostic pair of OMs also exports the exact FP16 tensor consumed by the original vocabulary matmul. One traced generation per archived prompt collects every real proposal block. The run checks proposal IDs and boundaries against the trace. Fixed-hidden tests cover one-hot probes across K32 and N16 boundaries, sampled-column reference logits, all offered Top-1 IDs, the earliest changed proposal, and how often it interrupts an accepted prefix. Each ids-only head is measured with a colocated FP16 control in rotating order across the real corpus. Three timed passes follow warmup. Copies, output checks and poison are outside Execute+Sync. Separate msprof captures record device task times.
 
 Each validated physical INT8 path is rebuilt in both full Draft gears. The runner checks the 26 original body executables, complete frozen KV outputs, unused proposal slots, and agreement with the standalone quantized Head on the same hidden rows. Independent full-generation runs use precisely the archived 20 mixed prompts, nine resident OMs, K15, one warmup, three measurements and the same runner as the four-gear baseline. The report includes a freshly measured FP16 control, comparisons to the archived run, throughput, request P95, emitted tokens, rounds, accepted/proposed counts, output and trace differences. Device reports, hidden data and weights stay in the server run directory.
+
+## FP16 reranking of eight W8A8 candidates
+
+~~~bash
+bash framework/custom_ops/draft_head_int8/rerank.sh --from-run draft-head-int8-7srtOf
+~~~
+
+The device takes the best eight 256-token groups by their maximum and then the best eight tokens within those groups. Equal quantized scores prefer the lower vocabulary ID. The full Draft graphs gather the original FP16 rows from their bound input embedding. Two rescore paths use either a small FP16 MatMul or FP32 products and reduction with a final FP16 cast. A tie in the rounded scores selects the lowest absolute ID.
+
+The experiment measures each compiled Head against both existing controls on the archived 646 hidden blocks. It selects by exact offered blocks, exact IDs and then paired median time. Both integrated gears must pass the frozen KV and masked-ID checks. The same 20 mixed prompts run on fresh FP16, corrected and raw W8A8 plans. The report records exact tokens, stops, proposal/Verify traces, request P95, ready HBM and profiler task times. Use `--resume draft-head-top8-RUN` to continue from a previous attempt.

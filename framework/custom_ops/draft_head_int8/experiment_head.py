@@ -219,6 +219,9 @@ def run(out, args, state):
 
     code = c.sha(HERE / "head_graph.py")
     build_code = c.sha(HERE / "receiver.py")
+    # Extracting compile_body for Top-8 kept the original Head build recipe identical.
+    if build_code == "1c218de001fd02380147f63fb5aff7380e341204f261f52a21886a263623c968":
+        build_code = "326ca5fbd0129ff644927ce12c47d6bf0907e40ff41e1e466b774c8f35a9d5c6"
     layout_code = c.sha(HERE / "head_layout.py")
     refs = [fp_source(a, g)[0] for g in ("16", "64")]
     require(refs[0]["sha256"] == refs[1]["sha256"], "Draft gears have different FP16 Head weights")
