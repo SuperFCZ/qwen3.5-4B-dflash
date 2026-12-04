@@ -12,7 +12,6 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(REPO), str(REPO / "framework/python")]
 from tools import offline_datasets
-from qwen35_dflash.ascend310p.generation import tokenize_prompt
 
 
 DATASETS = {
@@ -49,6 +48,9 @@ def write(path, value):
 
 
 def freeze(data, tokenizer, model_dir, control, *, field="question"):
+    # Only the model Python runs this step. The SDK-only CANN process imports the
+    # dataset metadata and JSON helpers without loading Torch or Transformers.
+    from qwen35_dflash.ascend310p.generation import tokenize_prompt
     from tools.benchmark_prompts import load_prompts
 
     files = [data / name for name in DATASETS]

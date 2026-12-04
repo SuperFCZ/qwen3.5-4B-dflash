@@ -3,6 +3,7 @@
 # ruff: noqa: E402 -- match the receiver entry point's sibling module imports.
 from pathlib import Path
 import sys
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,14 @@ import dataset_measure as measure
 import dataset_inputs as inputs
 from dataset_inputs import BUDGET, DATASETS, EOS, write
 from head_graph import c
+
+
+def test_gate_process_can_import_full_data_driver_without_model_libraries():
+    script = (
+        "import sys;sys.modules['torch']=None;sys.modules['transformers']=None;"
+        "sys.path.insert(0,sys.argv[1]);import dataset_experiment"
+    )
+    subprocess.run([sys.executable, "-B", "-c", script, str(Path(__file__).resolve().parents[1])], check=True)
 
 
 def corpus(counts):
