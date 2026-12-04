@@ -32,7 +32,7 @@ from experiment_head import (
 from pair_graph import load_model
 from pair_reference import compile_om
 from receiver import compile_body, head_binding
-from rerank_graph import TOP, replace_argmax, selector_model
+from rerank_graph import TOP, group_width, replace_argmax, selector_model
 
 RAW = "w8a8-native"
 
@@ -43,7 +43,7 @@ def save_air(d, m):
     return c.identity(path)
 
 
-def selector_fixture(rows, n, tile=256):
+def selector_fixture(rows, n, tile=256, count=TOP):
     rng = np.random.default_rng(72507)
     x = rng.normal(size=(rows, n)).astype("<f2")
     x[0] = 0
@@ -51,13 +51,13 @@ def selector_fixture(rows, n, tile=256):
     x[1] = -4
     x[1, tile - 3 : tile + 10] = 4
     x[2] = -11
-    x[2, -TOP:] = np.arange(TOP) - 7
+    x[2, -count:] = np.arange(count) - (count - 1)
     x[3] = -5
     x[3, tile - 1 :: tile] = 4
     x[3, -1] = 6
     x[4] = -3
     x[4, -tile::2] = -1
-    x[4, -8:] = np.nextafter(np.float16(-1), np.float16(0))
+    x[4, -count:] = np.nextafter(np.float16(-1), np.float16(0))
     x[5] = 1
     x[5, -tile:] = np.nextafter(np.float16(1), np.float16(2))
     x[6:] = np.rint(x[6:].astype("f4") * 16).astype("<f2") / np.float16(16)
@@ -66,14 +66,15 @@ def selector_fixture(rows, n, tile=256):
 
 def check_selection(d, a, model):
     r, n = model["abi"]["inputs"][0]["shape"]
-    x = selector_fixture(r, n)
+    count = model["abi"]["outputs"][0]["shape"][-1]
+    x = selector_fixture(r, n, group_width(count), count)
     path = d / "logits.fp16"
     x.tofile(path)
     out, mutations = capture(
         d / "probe", c.verify(a["raw_runner"]), model, {"logits": c.identity(path)}, a["env"]
     )
-    ids = np.fromfile(c.verify(out["shortlist"]), "<i8").reshape(r, TOP)
-    expected = np.argsort(-x.astype("f4"), axis=1, kind="stable")[:, :TOP]
+    ids = np.fromfile(c.verify(out["shortlist"]), "<i8").reshape(r, count)
+    expected = np.argsort(-x.astype("f4"), axis=1, kind="stable")[:, :count]
     require(
         not mutations and np.array_equal(np.sort(ids, axis=1), np.sort(expected, axis=1)),
         "device shortlist differs on tile boundaries, equal logits or adjacent FP16 scores",
@@ -82,13 +83,13 @@ def check_selection(d, a, model):
     return dict(rows=r, ids=out["shortlist"])
 
 
-def checked_head(d, a, native_air, public, fp, method, selection, gear=None):
+def checked_head(d, a, native_air, public, fp, method, selection, gear=None, *, count=TOP):
     model = load_model(a["desc"], native_air)
-    replace_argmax(model, fp, method, integrated=gear is not None, selection=selection)
+    replace_argmax(model, fp, method, integrated=gear is not None, selection=selection, count=count)
     air = save_air(d, model)
     del model
     if gear is not None:
-        return compile_body(d, a, gear, RAW + "-top8-" + method, air, public)
+        return compile_body(d, a, gear, f"{RAW}-top{count}-{method}", air, public)
     result = compile_om(d, dict(air=air, abi=public), c.verify(a["atc"]), a["env"], dump=True)
     return dict(result, head=head_binding(result, RAW, a), air=air)
 

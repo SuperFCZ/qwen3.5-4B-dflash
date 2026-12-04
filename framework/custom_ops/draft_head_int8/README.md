@@ -21,3 +21,13 @@ bash framework/custom_ops/draft_head_int8/rerank.sh --from-run draft-head-int8-7
 The device takes the best eight 256-token groups by their maximum and then the best eight tokens within those groups. Equal quantized scores prefer the lower vocabulary ID. The full Draft graphs gather the original FP16 rows from their bound input embedding. Two rescore paths use either a small FP16 MatMul or FP32 products and reduction with a final FP16 cast. A tie in the rounded scores selects the lowest absolute ID.
 
 The experiment measures each compiled Head against both existing controls on the archived 646 hidden blocks. It selects by exact offered blocks, exact IDs and then paired median time. Both integrated gears must pass the frozen KV and masked-ID checks. The same 20 mixed prompts run on fresh FP16, corrected and raw W8A8 plans. The report records exact tokens, stops, proposal/Verify traces, request P95, ready HBM and profiler task times. Use `--resume draft-head-top8-RUN` to continue from a previous attempt.
+
+## Full-dataset FP16, Top-8 and Top-16 comparison
+
+~~~bash
+bash framework/custom_ops/draft_head_int8/full_dataset.sh --from-run draft-head-top8-LkPrpw
+~~~
+
+This run reads GSM8K, HumanEval, MATH-500, MBPP and MT-Bench from `/home/w00949577/dataset`. It verifies the tokenizer against the 20 previously measured prompts and freezes all 2,563 input sequences once. Each Head generates independently up to 512 new tokens with K15, zero warmups and one measured request per question. The FP16 and Top-8 plans come directly from the measured vector run. Top-16 uses 128-token vocabulary groups so all tie-break indices are exactly representable. Its vector rescore uses the same FP16 embedding and rounding rule as Top-8.
+
+The command rotates the three modes between shards on device 0. Each completed batch is checkpointed. `progress.json` records the current shard and number of compared questions. Continue with `--resume draft-head-datasets-RUN`. The final `result.json` gives per-file and pooled sequence/stop and full-trace matches, gains and losses going from eight to sixteen candidates, actual output-token throughput, request P95 and Draft/Verify timings. Full generated IDs and complete round traces are in the server-side case reports. `differences.json` indexes the differing questions and their first divergent positions.

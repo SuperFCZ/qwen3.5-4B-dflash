@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 from rerank_experiment import selector_fixture
 import rerank_experiment as driver
-from rerank_graph import Rerank, TOP, replace_argmax, selector_model
+from rerank_graph import Rerank, TOP, group_width, replace_argmax, selector_model
 from head_graph import c, finish, nd_desc
 from air import protobuf_classes
 
@@ -81,14 +81,15 @@ def evaluate(nodes, tab):
 
 
 @pytest.mark.parametrize("selection", ["topk", "argmax"])
-def test_device_graph_exact_across_tiles_ties_and_max_id(selection):
+@pytest.mark.parametrize("count", [8, 16])
+def test_device_graph_exact_across_tiles_ties_and_max_id(selection, count):
     r, n = 15, 248320
-    inputs = selector_fixture(r, n)
-    m, abi = selector_model(source(), r, n, selection=selection)
-    assert abi["outputs"] == [dict(name="shortlist", dtype="int64", shape=[r, TOP])]
+    inputs = selector_fixture(r, n, group_width(count), count)
+    m, abi = selector_model(source(), r, n, selection=selection, count=count)
+    assert abi["outputs"] == [dict(name="shortlist", dtype="int64", shape=[r, count])]
     g = m.graph[0]
     out = evaluate(g.op, {"logits:0": inputs})[g.output[0]]
-    ref = np.argsort(-inputs.astype("f4"), axis=1, kind="stable")[:, :TOP]
+    ref = np.argsort(-inputs.astype("f4"), axis=1, kind="stable")[:, :count]
     assert np.array_equal(np.sort(out, axis=1), np.sort(ref, axis=1))
 
 
@@ -114,6 +115,23 @@ def test_original_fp16_scores_round_before_absolute_id_tie_break(method):
     out = evaluate(b.nodes, dict(x=x, ids=ids, w=w))[y]
     assert out.tolist() == [[90001, 7775, 100116]]
     assert next(op for op in b.nodes if op.type == "GatherV2").input[0] == "w"
+
+
+def test_top16_vector_rescores_last_candidate_and_keeps_absolute_id_ties():
+    r, n, k = 2, 248320, 32
+    b = Rerank(type(source().graph[0].op[0]), "x", r, k, n, count=16)
+    b.outputs.update(ids=(7, [r, 16]), w=(2, [n, k]))
+    w = np.zeros((n, k), dtype="<f2")
+    ids = np.arange(32, dtype="i4").reshape(2, 16) + 90000
+    ids[0, -1] = 248319
+    w[248319, 3] = 1
+    w[90017, 2] = 1
+    w[90031, 0] = 1
+    w[90031, 1] = 0.0002
+    out = b.winner("ids", "w", "vector")
+    assert evaluate(b.nodes, dict(x=np.ones((r, k), dtype="<f2"), ids=ids, w=w))[out].tolist() == [
+        [248319, 90017]
+    ]
 
 
 def test_integrated_graft_shares_original_weight_and_keeps_mask_and_outputs(tmp_path):

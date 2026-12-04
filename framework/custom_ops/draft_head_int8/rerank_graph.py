@@ -1,4 +1,4 @@
-"""Select an exact finite-logit Top-8 on device, then rescore its original FP16 table rows."""
+"""Select an exact finite-logit vocabulary shortlist on device, then rescore its original FP16 table rows."""
 
 import numpy as np
 
@@ -8,11 +8,19 @@ TOP = 8
 TILE = 256
 
 
+def group_width(count):
+    require(count in (8, 16), "expected 8 or 16 vocabulary candidates")
+    # The stable selector represents priority indices through 2048 exactly in FP16.
+    return TOP * TILE // count
+
+
 class Rerank(Head):
-    def __init__(self, *args, selection="topk"):
+    def __init__(self, *args, selection="topk", count=TOP):
         super().__init__(*args)
         require(selection in ("topk", "argmax"), "unknown shortlist implementation")
         self.selection = selection
+        self.count = count
+        self.tile = group_width(count)
 
     def literal(self, name, array):
         a = np.asarray(array, dtype="<f2")
@@ -60,9 +68,9 @@ class Rerank(Head):
     def top(self, name, a):
         if self.selection == "argmax":
             return self.repeated_max(name, a)
-        k = self.ints("rr_" + name + "_k", TOP)
+        k = self.ints("rr_" + name + "_k", self.count)
         dt, dims = self.outputs[a]
-        dst = [*dims[:-1], TOP]
+        dst = [*dims[:-1], self.count]
         e = self.add(
             "rr_" + name,
             "TopKV2",
@@ -80,7 +88,7 @@ class Rerank(Head):
         floor = self.literal(name + "_disabled", -np.inf)
         current = a
         picks = []
-        for i in range(TOP):
+        for i in range(self.count):
             tag = name + "_" + str(i)
             e = self.add(
                 "rr_" + tag,
@@ -91,36 +99,36 @@ class Rerank(Head):
             )
             e = self.reshape("rr_" + tag + "_column", e, [r, 1])
             picks.append(("x" + str(i), e))
-            if i + 1 < TOP:
+            if i + 1 < self.count:
                 hit = self.binary(tag + "_hit", "Equal", e, pos, 11, dims)
                 current = self.where(tag + "_drop", hit, floor, current, 2, dims)
         ids = self.add(
             "rr_" + name + "_join",
             "ConcatD",
             picks,
-            [("y", 7, [r, TOP])],
-            {"N": ("i", TOP), "concat_dim": ("i", 1)},
+            [("y", 7, [r, self.count])],
+            {"N": ("i", self.count), "concat_dim": ("i", 1)},
         )
         values = self.add(
             "rr_" + name + "_read",
             "GatherElements",
             [("x", a), ("index", ids)],
-            [("y", 2, [r, TOP])],
+            [("y", 2, [r, self.count])],
             {"dim": ("i", 1)},
         )
         return values, ids
 
-    def first_eight(self, name, a):
-        # Use the eighth *value* only. The second TopK sees unique integer priorities
+    def best_indices(self, name, a):
+        # Use the cutoff *value* only. The second TopK sees unique integer priorities
         # at every eligible index, even when the first TopK arbitrarily breaks ties.
         _, dims = self.outputs[a]
         rows, width = dims
-        require(TOP <= width <= 2048, "half must exactly represent each tie-break priority")
+        require(self.count <= width <= 2048, "half must exactly represent each tie-break priority")
         if self.selection == "argmax":
             return self.repeated_max(name, a)[1]
         values, _ = self.top(name + "_values", a)
         cutoff = self.gather(
-            name + "_cut", values, self.ints("rr_" + name + "_last", [TOP - 1]), 1, [rows, 1]
+            name + "_cut", values, self.ints("rr_" + name + "_last", [self.count - 1]), 1, [rows, 1]
         )
         high = self.binary(name + "_above", "Greater", a, cutoff, 11, dims)
         tied = self.binary(name + "_equal", "Equal", a, cutoff, 11, dims)
@@ -136,67 +144,75 @@ class Rerank(Head):
         key = self.where(name + "_key", high, self.literal(name + "_high_order", width - pos), lower, 2, dims)
         return self.top(name + "_indices", key)[1]
 
-    def shortlist(self, logits, tile=TILE):
+    def shortlist(self, logits, tile=None):
+        tile = self.tile if tile is None else tile
         r, n = self.rows, self.n
         require(n % tile == 0, "incomplete vocabulary tile")
         groups = n // tile
         tiles = self.reshape("rr_tiles", logits, [r, groups, tile])
         peaks = self.reduce_last("peaks", "ReduceMax", tiles)
-        groups8 = self.first_eight("groups", peaks)
+        chosen_groups = self.best_indices("groups", peaks)
         # In this order the relative position in the union has the same ordering as the absolute token ID.
-        gf = self.cast("group_fp16", groups8, 2)
-        neg = self.add("rr_neg_groups", "Neg", [("x", gf)], [("y", 2, [r, TOP])])
+        gf = self.cast("group_fp16", chosen_groups, 2)
+        neg = self.add("rr_neg_groups", "Neg", [("x", gf)], [("y", 2, [r, self.count])])
         ordered, _ = self.top("order_groups", neg)
-        ordered = self.add("rr_pos_groups", "Neg", [("x", ordered)], [("y", 2, [r, TOP])])
+        ordered = self.add("rr_pos_groups", "Neg", [("x", ordered)], [("y", 2, [r, self.count])])
         ordered = self.cast("group_ids", ordered, 7)
         row = np.arange(r, dtype=np.int32)[:, None]
         flat_groups = self.binary(
-            "group_offsets", "Add", ordered, self.ints("rr_group_base", row * groups), 7, [r, TOP]
+            "group_offsets", "Add", ordered, self.ints("rr_group_base", row * groups), 7, [r, self.count]
         )
         flat = self.reshape("rr_flat_tiles", logits, [r * groups, tile])
-        pool = self.gather("read_tiles", flat, flat_groups, 0, [r, TOP, tile])
-        pool = self.reshape("rr_pool", pool, [r, TOP * tile])
-        slots = self.first_eight("tokens", pool)
-        bases = self.binary("token_offsets", "Mul", ordered, self.ints("rr_tile_width", tile), 7, [r, TOP])
-        bases = self.reshape("rr_token_base", bases, [r, TOP, 1])
+        pool = self.gather("read_tiles", flat, flat_groups, 0, [r, self.count, tile])
+        pool = self.reshape("rr_pool", pool, [r, self.count * tile])
+        slots = self.best_indices("tokens", pool)
+        bases = self.binary(
+            "token_offsets", "Mul", ordered, self.ints("rr_tile_width", tile), 7, [r, self.count]
+        )
+        bases = self.reshape("rr_token_base", bases, [r, self.count, 1])
         ids = self.binary(
-            "abs_ids", "Add", bases, self.ints("rr_lane", np.arange(tile, dtype=np.int32)), 7, [r, TOP, tile]
+            "abs_ids",
+            "Add",
+            bases,
+            self.ints("rr_lane", np.arange(tile, dtype=np.int32)),
+            7,
+            [r, self.count, tile],
         )
-        ids = self.reshape("rr_id_table", ids, [r * TOP * tile])
+        ids = self.reshape("rr_id_table", ids, [r * self.count * tile])
         slots = self.binary(
-            "row_slots", "Add", slots, self.ints("rr_pool_base", row * TOP * tile), 7, [r, TOP]
+            "row_slots", "Add", slots, self.ints("rr_pool_base", row * self.count * tile), 7, [r, self.count]
         )
-        return self.gather("shortlist", ids, slots, 0, [r, TOP])
+        return self.gather("shortlist", ids, slots, 0, [r, self.count])
 
     def winner(self, ids, table, method):
         r, k = self.rows, self.k
-        w = self.gather("weight_rows", table, ids, 0, [r, TOP, k])
+        w = self.gather("weight_rows", table, ids, 0, [r, self.count, k])
         if method == "cube":
             # Preserve the original MatMul's M and K. Each of its 15 rows takes
-            # its own 8 vocabulary columns from this small [15,120] result.
-            w = self.reshape("rr_cube_w", w, [r * TOP, k])
+            # its own shortlisted columns from the shared small result.
+            w = self.reshape("rr_cube_w", w, [r * self.count, k])
             y = self.add(
                 "rr_cube",
                 "MatMul",
                 [("x1", self.root), ("x2", w)],
-                [("y", 2, [r, r * TOP])],
+                [("y", 2, [r, r * self.count])],
                 {"transpose_x1": ("b", False), "transpose_x2": ("b", True)},
             )
-            y = self.reshape("rr_cube_rows", y, [r * r, TOP])
+            y = self.reshape("rr_cube_rows", y, [r * r, self.count])
             diag = self.ints("rr_diag", np.arange(r, dtype=np.int32) * (r + 1))
-            scores = self.gather("diagonal", y, diag, 0, [r, TOP])
+            scores = self.gather("diagonal", y, diag, 0, [r, self.count])
         else:
             require(method == "vector", "unknown FP16 rescore")
             x = self.reshape("rr_vector_x", self.cast("x_fp32", self.root, 1), [r, 1, k])
-            prod = self.binary("products", "Mul", x, self.cast("w_fp32", w, 1), 1, [r, TOP, k])
+            prod = self.binary("products", "Mul", x, self.cast("w_fp32", w, 1), 1, [r, self.count, k])
             scores = self.cast("fp16_scores", self.reduce_last("sum", "ReduceSum", prod), 2)
         best = self.reduce_last("max_score", "ReduceMax", scores, True)
-        eq = self.binary("wins", "Equal", scores, best, 11, [r, TOP])
-        finalists = self.where("winning_ids", eq, ids, self.ints("rr_outside", self.n), 7, [r, TOP])
+        eq = self.binary("wins", "Equal", scores, best, 11, [r, self.count])
+        finalists = self.where("winning_ids", eq, ids, self.ints("rr_outside", self.n), 7, [r, self.count])
         return self.reshape("rr_winner", self.reduce_last("lowest_id", "ReduceMin", finalists), [1, r])
 
 
-def selector_model(source, rows, n, tile=TILE, selection="topk"):
+def selector_model(source, rows, n, tile=None, selection="topk", count=TOP):
     model = type(source)(
         name="draft_head_shortlist", version=source.version, custom_version=source.custom_version
     )
@@ -206,24 +222,24 @@ def selector_model(source, rows, n, tile=TILE, selection="topk"):
     data.attr["index"].i = 0
     g.op.add().CopyFrom(data)
     g.input.append("logits:0")
-    b = Rerank(cls, "logits:0", rows, n, n, selection=selection)
+    b = Rerank(cls, "logits:0", rows, n, n, selection=selection, count=count)
     ids = b.shortlist("logits:0", tile)
     # The archived guarded replay runner accepts INT64 token ports.
-    ids = b.add("rr_probe_ids", "Cast", [("x", ids)], [("y", 8, [rows, TOP])], {"dst_type": ("i", 9)})
+    ids = b.add("rr_probe_ids", "Cast", [("x", ids)], [("y", 8, [rows, count])], {"dst_type": ("i", 9)})
     g.op.extend(b.nodes)
     net = g.op.add(name="NetOutput", type="NetOutput")
     net.input.append(ids)
-    nd_desc(net.input_desc.add(), "shortlist", 8, [rows, TOP])
+    nd_desc(net.input_desc.add(), "shortlist", 8, [rows, count])
     g.output.append(ids)
     finish(net)
     for i, op in enumerate(g.op):
         op.id = i
     return model, dict(
-        inputs=[spec("logits", "float16", [rows, n])], outputs=[spec("shortlist", "int64", [rows, TOP])]
+        inputs=[spec("logits", "float16", [rows, n])], outputs=[spec("shortlist", "int64", [rows, count])]
     )
 
 
-def replace_argmax(model, fp16, method, *, integrated, selection="topk", tile=TILE):
+def replace_argmax(model, fp16, method, *, integrated, selection="topk", tile=None, count=TOP):
     g = model.graph[0]
     table = {v.name: v for v in g.op}
     (arg,) = (
@@ -246,7 +262,7 @@ def replace_argmax(model, fp16, method, *, integrated, selection="topk", tile=TI
         and arg.output_desc[0].dtype == 7,
         "different native W8A8 Head output",
     )
-    b = Rerank(type(arg), hidden, r, k, n, selection=selection)
+    b = Rerank(type(arg), hidden, r, k, n, selection=selection, count=count)
     b.outputs[logits] = (2, [r, n])
     if integrated:
         embed = table["target_embedding"]
