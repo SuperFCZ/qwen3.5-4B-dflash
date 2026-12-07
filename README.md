@@ -1,5 +1,9 @@
 # Qwen3.5-4B DFlash
 
+本分支保存 Ascend 310P3 / CANN 9.0.0 的组合方案：五层 Draft 使用 W8A8 词表投影与 Top‑16 FP16 复排，Target 的四档 Prefill 共用权重，M128/M512 使用优化后的 Down。C++ runner 按剩余输入长度选择档位，使用 K15 Chunk Verify。
+
+在已有模型资产的服务器上运行 `bash framework/custom_ops/ascend310p3/verify.sh "$DFLASH_RUN_ROOT/runs/draft-head-down-aGuoSJ"`。追加 `--rebuild` 可从本分支的算子和组图源码重新编译两档 Draft 与两档 Target，再执行同样的 20 题验收。详见 [310P3 构建与验证](framework/custom_ops/ascend310p3/README.md)。
+
 Ascend310P 投机解码：OM 使用 W8A8 Target，Draft 可选 FP16、W4A16、W8A16；
 支持 GDR Chunk 与 MTP 验证。所有 Draft 共用导出、编译、测试入口和 C++ runner。
 
