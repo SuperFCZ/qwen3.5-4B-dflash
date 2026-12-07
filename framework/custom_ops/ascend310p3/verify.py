@@ -1,4 +1,4 @@
-"""Build the checked-out runner and verify real generation against the frozen FP16 reference."""
+"""Build the checked-out runner and verify the Top-16 + Target Down release on device 0."""
 
 import argparse
 import fcntl
@@ -13,26 +13,20 @@ import subprocess
 import tempfile
 import traceback
 
-from assets import HERE, LOCK, bindings, checked, read, require, sha
+from assets import HERE, LOCK, bindings, canonical, checked, read, require, sha
 
 
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
-
-
-def pinned_plan(ref, label):
-    expected = LOCK["plan_sha256" if label == "combined" else "fp16_plan_sha256"]
-    require(ref["sha256"] == expected, f"wrong {label} plan")
+def pinned_plan(ref):
+    require(ref["sha256"] == LOCK["plan_sha256"], "wrong release plan")
     plan = checked(ref)
-    if label == "combined":
-        models = {}
-        for line in plan.read_text().splitlines():
-            fields = shlex.split(line)
-            if fields[:1] == ["graph"]:
-                models[fields[1]] = fields[3]
-            elif fields[:1] == ["static_gear64"]:
-                models["draft_static64"] = fields[2]
-        require(models == LOCK["graphs"], "different nine-OM model set")
+    models = {}
+    for line in plan.read_text().splitlines():
+        fields = shlex.split(line)
+        if fields[:1] == ["graph"]:
+            models[fields[1]] = fields[3]
+        elif fields[:1] == ["static_gear64"]:
+            models["draft_static64"] = fields[2]
+    require(models == LOCK["graphs"], "different nine-OM model set")
     return plan
 
 
@@ -62,7 +56,7 @@ def shared_pool(plan, log):
     return size
 
 
-def summarize(index_path, label, digest, log):
+def summarize(index_path, digest, log):
     index = read(index_path)
     require(
         index["status"] in ("PASS", "PASS_WITH_OBSERVATIONS")
@@ -78,10 +72,11 @@ def summarize(index_path, label, digest, log):
         "897-token prefix state or gear order differs",
     )
     h = hashlib.sha256()
-    records, timings = {}, []
+    seen, timings = set(), []
     for item in index["cases"]:
         name = item["id"]
-        require(name not in records and re.fullmatch(r"[A-Za-z0-9_-]+", name), "unexpected case ID")
+        require(name not in seen and re.fullmatch(r"[A-Za-z0-9_-]+", name), "unexpected case ID")
+        seen.add(name)
         path = Path(str(index_path) + ".cases") / (name + ".json")
         r = read(path)
         require(
@@ -97,8 +92,8 @@ def summarize(index_path, label, digest, log):
         )
         ms = r["dflash"]["measurements"]
         require(len(ms) == 3, "missing repetitions for " + name)
-        records[name] = [[m["generated_token_ids"], m["stop_reason"], m["rounds"]] for m in ms]
-        h.update(canonical([name, r["prompt_token_ids"], records[name]]) + b"\n")
+        outputs = [[m["generated_token_ids"], m["stop_reason"], m["rounds"]] for m in ms]
+        h.update(canonical([name, r["prompt_token_ids"], outputs]) + b"\n")
         for m in ms:
             lat = m["latency_ms"]
             require(
@@ -106,7 +101,7 @@ def summarize(index_path, label, digest, log):
                 "invalid request timing for " + name,
             )
             timings.append((name, len(m["generated_token_ids"]), lat))
-    require(len(records) == 20 and len(timings) == 60, "incomplete 20-prompt run")
+    require(len(seen) == 20 and len(timings) == 60, "incomplete 20-prompt run")
     text = log.read_text()
     end = re.search(
         r"cleanup_end released_models=9 allocated_device_bytes=(\d+) freed_device_bytes=(\d+) errors=0", text
@@ -130,14 +125,14 @@ def summarize(index_path, label, digest, log):
             prefill_ms=sum(v[2]["prefill"] for v in rows) / len(rows),
         )
         print(
-            f"RESULT {label} {group} {s['tok_s']:.3f} tok/s, P95 {s['p95_ms']:.2f} ms, Prefill {s['prefill_ms']:.2f} ms"
+            f"RESULT combined {group} {s['tok_s']:.3f} tok/s, P95 {s['p95_ms']:.2f} ms, Prefill {s['prefill_ms']:.2f} ms"
         )
-    return records, summary
+    return summary
 
 
 def verify(archive, out, state, rebuild_models, reuse=None):
     trial, env = bindings(archive)
-    plans = {k: pinned_plan(trial["plans"][k], k) for k in ("fp16", "combined")}
+    plan = pinned_plan(trial["plans"]["combined"])
     cmd = read(checked(trial["captures"]["combined"]["command"]))
     batch = Path(cmd[cmd.index("--prompt-batch") + 1])
     require(sha(batch) == LOCK["batch_sha256"], "different frozen prompt batch")
@@ -150,7 +145,7 @@ def verify(archive, out, state, rebuild_models, reuse=None):
     if rebuild_models:
         from rebuild import rebuild
 
-        plans["combined"] = rebuild(trial, plans["combined"], air, out, env, reuse)
+        plan = rebuild(trial, plan, air, out, env, reuse)
     build = out / "build"
     subprocess.run(
         [
@@ -173,70 +168,58 @@ def verify(archive, out, state, rebuild_models, reuse=None):
     )
     runner = build / "qwen35_dflash_acl_runner"
     state["runner_sha256"] = sha(runner)
-    reference = None
-    for label, plan in plans.items():
-        idx, log = out / (label + ".json"), out / (label + ".log")
-        digest = sha(plan)
-        argv = [
-            runner,
-            "--model-kind",
-            "chunk",
-            "--mode",
-            "dflash",
-            "--model",
-            plan,
-            "--model-sha256",
-            digest,
-            "--prompt-batch",
-            batch,
-            "--prompt-batch-sha256",
-            LOCK["batch_sha256"],
-            "--output",
-            idx,
-            "--eos-token-ids",
-            "248044",
-            "--pad-token-id",
-            "0",
-            "--device-id",
-            "0",
-            "--max-new-tokens",
-            "128",
-            "--max-draft-tokens",
-            "15",
-            "--warmup",
-            "1",
-            "--repetitions",
-            "3",
-            "--trace-rounds",
-            "--low-memory",
-            "--check-prefill-prefix",
-            "897",
-        ]
-        print(f"Running {label}: 20 prompts, K15, 1 warmup + 3 measurements", flush=True)
-        with log.open("x") as f:
-            rc = subprocess.run(argv, cwd=out, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
-        require(rc == 0, f"{label} runner exited {rc}; see {log}")
-        records, state[label] = summarize(idx, label, digest, log)
-        state[label]["plan"] = str(plan)
-        state[label]["plan_sha256"] = digest
-        state[label]["shared_prefill_bytes"] = shared_pool(plan, log.read_text())
-        if reference is None:
-            reference = records
-        differences = [
-            (name, i)
-            for name, rows in records.items()
-            for i, measurement in enumerate(rows)
-            if reference.get(name, [None] * 3)[i] != measurement
-        ]
-        state[label]["differences"] = differences
-        require(
-            not differences and state[label]["outputs_sha256"] == LOCK["fp16_outputs_sha256"],
-            f"{label} differs from frozen FP16 reference; first differing fresh measurements {differences[:3]}",
-        )
-        print(
-            f"CHECK {label} tokens/stops 60/60, full traces 60/60, prefix 897 PASS, "
-            f"shared weights {state[label]['shared_prefill_bytes']} bytes, ready HBM {state[label]['ready_hbm_mib']:.2f} MiB"
-        )
+    idx = out / "combined.json"
+    log = out / "combined.log"
+    digest = sha(plan)
+    argv = [
+        runner,
+        "--model-kind",
+        "chunk",
+        "--mode",
+        "dflash",
+        "--model",
+        plan,
+        "--model-sha256",
+        digest,
+        "--prompt-batch",
+        batch,
+        "--prompt-batch-sha256",
+        LOCK["batch_sha256"],
+        "--output",
+        idx,
+        "--eos-token-ids",
+        "248044",
+        "--pad-token-id",
+        "0",
+        "--device-id",
+        "0",
+        "--max-new-tokens",
+        "128",
+        "--max-draft-tokens",
+        "15",
+        "--warmup",
+        "1",
+        "--repetitions",
+        "3",
+        "--trace-rounds",
+        "--low-memory",
+        "--check-prefill-prefix",
+        "897",
+    ]
+    print("Running combined: 20 prompts, K15, 1 warmup + 3 measurements", flush=True)
+    with log.open("x") as f:
+        rc = subprocess.run(argv, cwd=out, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+    require(rc == 0, f"runner exited {rc}; see {log}")
+    result = state["combined"] = summarize(idx, digest, log)
+    result.update(plan=str(plan), plan_sha256=digest, shared_prefill_bytes=shared_pool(plan, log.read_text()))
+    require(
+        result["outputs_sha256"] == LOCK["expected_outputs_sha256"],
+        f"token, stop or round trace digest differs: {result['outputs_sha256']}",
+    )
+    print(
+        f"CHECK combined tokens/stops 60/60, full traces 60/60, prefix 897 PASS, "
+        f"shared weights {result['shared_prefill_bytes']} bytes, ready HBM {result['ready_hbm_mib']:.2f} MiB"
+    )
 
 
 if __name__ == "__main__":

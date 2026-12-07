@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "framework/custom_ops/ascend310p3"))
-from assets import LOCK
+from assets import LOCK, sha
 from operators import draft_modules, install_sources
 from rebuild import compiled_weights, draft_tiling_env, externalize, reusable_package
 from verify import canonical, shared_pool, summarize
@@ -132,11 +133,115 @@ def test_frozen_oracle_detects_rejected_proposals_even_with_same_output(tmp_path
     )
     index(True)
     with pytest.raises(ValueError, match="hardware protocol"):
-        summarize(idx, "test", "om", log)
+        summarize(idx, "om", log)
     index(False)
-    assert summarize(idx, "test", "om", log)[1]["outputs_sha256"] == expected.hexdigest()
+    assert summarize(idx, "om", log)["outputs_sha256"] == expected.hexdigest()
     f = Path(rows[-1]["report"])
     r = json.loads(f.read_text())
     r["dflash"]["measurements"][0]["rounds"][0]["proposed_token_ids"] = [6]
     f.write_text(json.dumps(r))
-    assert summarize(idx, "test", "om", log)[1]["outputs_sha256"] != expected.hexdigest()
+    assert summarize(idx, "om", log)["outputs_sha256"] != expected.hexdigest()
+
+
+@pytest.mark.parametrize("rebuild_models, matches", [(False, True), (True, True), (False, False)])
+def test_single_plan_uses_frozen_output_oracle(tmp_path, monkeypatch, rebuild_models, matches):
+    import rebuild
+    import source_check
+    import verify
+
+    def identity(path):
+        return {"path": str(path), "bytes": path.stat().st_size, "sha256": sha(path)}
+
+    plan = tmp_path / "plan"
+    graph_lines = [
+        f"static_gear64 model {v}" if k == "draft_static64" else f"graph {k} model {v}"
+        for k, v in LOCK["graphs"].items()
+    ]
+    plan.write_text("\n".join(graph_lines))
+    batch = tmp_path / "batch.txt"
+    batch.write_text("frozen")
+    command = tmp_path / "command.json"
+    command.write_text(json.dumps(["runner", "--prompt-batch", str(batch)]))
+    trial = {"plans": {"combined": identity(plan)}, "captures": {"combined": {"command": identity(command)}}}
+    monkeypatch.setitem(LOCK, "plan_sha256", sha(plan))
+    monkeypatch.setitem(LOCK, "batch_sha256", sha(batch))
+    monkeypatch.setenv("CANN_ROOT", str(tmp_path))
+    monkeypatch.setattr(verify, "bindings", lambda archive: (trial, {}))
+    monkeypatch.setattr(source_check, "check_sources", lambda *a: None)
+    rebuilt = tmp_path / "rebuilt.plan"
+    rebuilt.write_text(plan.read_text() + "\ndone\n")
+    monkeypatch.setattr(rebuild, "rebuild", lambda *a: rebuilt)
+    runs = []
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "cmake":
+            folder = tmp_path / "build"
+            folder.mkdir(exist_ok=True)
+            (folder / "qwen35_dflash_acl_runner").write_bytes(b"runner")
+        else:
+            runs.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    digest = LOCK["expected_outputs_sha256"] if matches else "wrong"
+    monkeypatch.setattr(verify, "summarize", lambda *a: {"outputs_sha256": digest, "ready_hbm_mib": 12})
+    monkeypatch.setattr(verify, "shared_pool", lambda *a: 42)
+    state = {}
+    if matches:
+        verify.verify(tmp_path, tmp_path, state, rebuild_models)
+    else:
+        with pytest.raises(ValueError, match="trace digest differs"):
+            verify.verify(tmp_path, tmp_path, state, rebuild_models)
+    (cmd,) = runs
+    chosen = rebuilt if rebuild_models else plan
+    assert cmd[cmd.index("--model") + 1] == chosen and cmd[cmd.index("--model-sha256") + 1] == sha(chosen)
+    assert set(state) == {"runner_sha256", "combined"}
+
+
+def test_rebuilds_int8_projection_and_top16_from_native_body(tmp_path, monkeypatch):
+    from ge import model_type, tensor_node
+    from head import Top16Head, build_top16, head_inputs
+
+    desc = os.getenv("DFLASH_GE_DESCRIPTOR")
+    if not desc:
+        pytest.skip("set DFLASH_GE_DESCRIPTOR to the CANN GE descriptor set")
+    m = model_type(Path(desc))(name="native-body")
+    g = m.graph.add(name="draft")
+    cls = type(g.op.add())
+    del g.op[:]
+    r, k, n = 15, 2560, 248320
+    input_node = tensor_node(cls, "hidden", "Data", [], [("y", 2, [r, k])])
+    g.op.add().CopyFrom(input_node)
+    b = Top16Head(cls, "hidden:0", r, k, n)
+    embed = tmp_path / "embedding"
+    embed.write_bytes(b"shared table")
+    monkeypatch.setitem(LOCK, "embedding_sha256", sha(embed))
+    b.file("embed", embed, 2, [n, k])
+    w = b.nodes.pop()
+    w.name = "target_embedding"
+    g.op.add().CopyFrom(w)
+    dq = tensor_node(cls, "template_dq", "DynamicQuant", [], [("q", 3, [1, 16, k]), ("s", 1, [1, 16])])
+    mm = tensor_node(cls, "template_mm", "QuantBatchMatmulV4444", [], [("y", 2, [1, 16, n])])
+    files = {key: tmp_path / key for key in ("native", "ratio", "scalar")}
+    b.logits(files, (dq, mm))
+    b.nodes[-1].name = "logits"
+    g.op.extend(b.nodes)
+    for v in (
+        tensor_node(cls, "view", "Reshape", [("logits:0", "x", 2, [r, n])], [("y", 2, [1, r, n])]),
+        tensor_node(cls, "ids", "ArgMaxV2", [("view:0", "x", 2, [1, r, n])], [("y", 7, [1, r])]),
+        tensor_node(cls, "mask", "Identity", [("ids:0", "x", 7, [1, r])], [("y", 7, [1, r])]),
+    ):
+        g.op.add().CopyFrom(v)
+    g.output.append("mask:0")
+    assert head_inputs(m) == (embed, files)
+    assert not any(v.type in {"MatMul", "MatMulV2"} for v in g.op)
+    stale = next(v for v in g.op if v.name == "draft_head_quant_native_projection")
+    stale.attr["stale"].b = True
+    build_top16(m, (dq, mm), files)
+    tab = {v.name: v for v in g.op}
+    assert "stale" not in tab["draft_head_quant_native_projection"].attr
+    assert tab["draft_head_quant_rr_weight_rows"].input[0] == "target_embedding:0"
+    assert list(tab["draft_head_quant_rr_weight_rows"].output_desc[0].shape.dim) == [15, 16, 2560]
+    assert (
+        tab["ids"].type == "Reshape" and list(g.output) == ["mask:0"] and list(tab["mask"].input) == ["ids:0"]
+    )

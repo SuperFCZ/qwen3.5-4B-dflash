@@ -1,6 +1,6 @@
 # 310P3 构建与验证
 
-本目录是 310P3、CANN 9.0.0 和逻辑容量 2,048 的已测配置。上游框架基线为 `9018673`，实验源码固定在 [8f06ff1](https://github.com/SuperFCZ/qwen3.5-4B-dflash/commit/8f06ff19461dc776e68561cc648c8cd946d4110b)。`release.json` 保存九张 OM、已测组合 plan、20 题输入、FP16 期望输出和前缀状态的 SHA‑256。
+本目录是 310P3、CANN 9.0.0 和逻辑容量 2,048 的已测配置。上游框架基线为 `9018673`，实验源码固定在 [8f06ff1](https://github.com/SuperFCZ/qwen3.5-4B-dflash/commit/8f06ff19461dc776e68561cc648c8cd946d4110b)。`release.json` 保存组合 plan、九张 OM、Draft 内核源码、20 题输入、期望输出轨迹和前缀状态的 SHA‑256。
 
 | 模块 | 采用的实现 |
 |---|---|
@@ -11,14 +11,14 @@
 
 ## 运行
 
-需要服务器现有的模型资产，包括 `draft-head-down-aGuoSJ` 及其索引引用的上游 AIR、量化常量、外置权重和 CANN 算子包。Git 保存手写源码、组图逻辑和指纹；大文件由服务器提供。使用 CANN 9.0.0 的 `set_env.sh`、CMake、C++17 及含 NumPy、protobuf 的 Python。默认 Python 为模型工作区的 `envs/gate310p/bin/python`，可用 `DFLASH_PYTHON` 指定等价环境，`CANN_ROOT` 指定工具链。
+需要服务器现有的 `draft-head-down-aGuoSJ` 归档及其引用的模型资产。Draft 从 C16/C64 的 W8A8 中间 AIR 重建投影与复排，权重打包和 16 个候选的精确打分均使用同一张 FP16 embedding 表。Target 使用已存 AIR、外置权重与 CANN 算子包。使用 CANN 9.0.0 的 `set_env.sh`、CMake、C++17 及含 NumPy、protobuf 的 Python。默认 Python 为模型工作区的 `envs/gate310p/bin/python`，可用 `DFLASH_PYTHON` 指定等价环境，`CANN_ROOT` 指定工具链。
 
 ```bash
 archive="$DFLASH_RUN_ROOT/runs/draft-head-down-aGuoSJ"
 bash framework/custom_ops/ascend310p3/verify.sh "$archive"
 ```
 
-该命令检查八种 Draft 实现的 host/device 源码和头文件，重做 Head 量化与组图、Target Gate/Up 和 Down 组图，并编译本分支的 C++ runner。然后在设备 0 上依次运行 FP16 Draft Head 对照和组合版。每组混合 8 道短题、12 道长题，每题预热一次、正式三次，每轮最多提议 15 个 token，每次最多生成 128 个 token。
+该命令检查八种 Draft 实现的 host/device 源码和头文件，重做 Head 量化与组图、Target Gate/Up 和 Down 组图，并编译本分支的 C++ runner。设备 0 只运行组合 plan。一次混跑包含 8 道短题和 12 道长题，每题预热一次、正式三次，每轮最多提议 15 个 token，每次最多生成 128 个 token。
 
 ```bash
 bash framework/custom_ops/ascend310p3/verify.sh "$archive" --rebuild
@@ -28,7 +28,7 @@ bash framework/custom_ops/ascend310p3/verify.sh "$archive" --rebuild
 
 重试可使用 `--reuse-packages /path/to/runs/best310p3-PRIOR`。脚本会核对之前的包源码、SDK 和设备二进制指纹，复用符合条件的包，在本次目录重新编译 OM。每档 Draft 的 ATC 调度记录保存在 `platform.jsonl` 和 `schedule.jsonl`。
 
-两种模式都要通过 60/60 条生成序列、停止原因和完整提议/Verify 轨迹比对，以及 897-token 前缀的状态指纹。终端输出各组吞吐、请求 P95、平均 Prefill 和就绪 HBM，成功时打印 `VERIFIED_310P3 REPORT`。原组合实测为 62.389 tok/s、P95 3770.53 ms、就绪 HBM 15235.29 MiB。吞吐随设备状态波动；性能数值独立于正确性判定。
+两种模式都直接用冻结指纹核对 60 次生成的完整 token 序列、停止原因、提议/Verify 轨迹，以及 897-token 前缀的状态。终端报告各组吞吐、请求 P95、平均 Prefill、共享权重字节数和就绪 HBM，成功时打印 `VERIFIED_310P3 REPORT`。已重建的组合版在 20 题上的实测为 62.286 tok/s、请求 P95 3776.52 ms、就绪 HBM 15235.31 MiB。
 
 ## 源码
 

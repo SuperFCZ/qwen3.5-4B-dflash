@@ -1,10 +1,9 @@
 # Third-party source notices
 
-- The feature-enabled Qwen3.5 modeling sibling and portable configuration are
-  derived from Hugging Face Transformers v5.14.1 and retain their Apache-2.0
-  headers. Only DFlash instrumentation and portable import paths are changed.
-  Runtime source identities are listed in `SOURCE_LOCK.json`; the full license
-  text is in `LICENSES/Apache-2.0.txt`.
+- The upstream Qwen3.5 model and configuration used to prepare the receiver assets
+  derive from Hugging Face Transformers v5.14.1. The upstream framework records
+  their source identities in its [source lock](https://github.com/SuperFCZ/qwen3.5-4B-dflash/blob/90186732d915e8b058b2a053d205991d805eae76/SOURCE_LOCK.json).
+  The full license text is in `LICENSES/Apache-2.0.txt`.
 - DFlash behavior follows the public z-lab DFlash software implementation,
   which is MIT licensed. The separate
   `z-lab/Qwen3.5-4B-DFlash` checkpoint model card declares Apache-2.0. Software

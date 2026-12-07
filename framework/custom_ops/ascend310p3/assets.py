@@ -20,6 +20,10 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
 def sha(path):
     h = hashlib.sha256()
     with Path(path).open("rb") as f:

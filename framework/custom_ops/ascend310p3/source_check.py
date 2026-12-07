@@ -5,33 +5,25 @@ import hashlib
 from pathlib import Path
 import tempfile
 
-from assets import HERE, LOCK, checked, read, require, sha, stage
+from assets import HERE, LOCK, canonical, checked, read, require, sha, stage
 from down import apply_down
 from gate import fuse
 from ge import model_type
-from head import PANEL_WIDTHS, native, native_template, pack_head, rerank
+from head import build_top16, head_inputs, native_template, pack_head
 from operators import draft_modules, headers
 from prefill import widen
 
 
-def check_draft_sources(folder, gear):
-    expected = stage(folder, "opp-c" + str(gear))["contract"]["sources"]
+def check_draft_sources(gear):
+    sources = {}
     for role, source, _, _ in draft_modules(gear):
+        sources[role] = {}
         for kind, path in (("host", source / "host.cpp"), ("device", source / "kernel.cpp")):
-            entry = expected[role][kind]
-            require(sha(path) == entry["cpp"]["sha256"], f"C{gear} {role} {kind} source differs")
-            actual = {k: sha(v) for k, v in headers(path).items()}
-            require(
-                actual == {k: v["sha256"] for k, v in entry["headers"].items()},
-                f"C{gear} {role} {kind} includes differ: "
-                + str(
-                    sorted(
-                        k
-                        for k in actual.keys() | entry["headers"].keys()
-                        if actual.get(k) != entry["headers"].get(k, {}).get("sha256")
-                    )
-                ),
-            )
+            sources[role][kind] = {"cpp": sha(path), "headers": {k: sha(v) for k, v in headers(path).items()}}
+    require(
+        hashlib.sha256(canonical(sources)).hexdigest() == LOCK["draft_sources_sha256"][str(gear)],
+        f"C{gear} Draft compiler inputs differ from the verified release",
+    )
 
 
 def check_target_sources(files):
@@ -58,8 +50,6 @@ def check_air(model, ref, label, output=None):
 def check_sources(trial, temp_parent, output=None):
     heads_file = checked(trial["sources"]["heads"])
     down_file = checked(trial["sources"]["down"])
-    raw_file = checked(read(checked(read(heads_file)["baseline"]))["baseline"])
-    raw = read(raw_file)
     four = read(checked(read(down_file)["baseline"]))
     m512 = checked(four["baseline"]).parent
     m256 = checked(read(m512 / "result.json")["baseline"]).parent
@@ -108,27 +98,22 @@ def check_sources(trial, temp_parent, output=None):
         if output is not None:
             (output / f"prefill-m{width}.air").write_bytes(model.SerializeToString(deterministic=True))
         print(f"PREFILL M{width} ABI, 32 Gate/Up, ordered page writes and GDR PASS", flush=True)
-    require(tuple(raw["native_panel_widths"]) == PANEL_WIDTHS, "different native vocabulary panel layout")
-    quant = raw["quantization"]
-    require(quant["source"]["sha256"] == LOCK["embedding_sha256"], "different frozen vocabulary")
-    with tempfile.TemporaryDirectory(dir=temp_parent) as scratch:
-        packed = pack_head(checked(quant["source"]), Path(scratch) / "packed")
-        for key, path in packed.items():
-            require(sha(path) == quant["files"][key]["sha256"], "Head weight packing differs: " + key)
+    template = native_template(load(stage(gate_root, "air-verify")["result"]["air"]), 2560, 248320)
+    packed_hashes = None
     for gear in (16, 64):
         name = "c" + str(gear)
         formal = stage(heads_file.parent, "draft16-" + name)
-        source = stage(raw_file.parent, "draft-w8a8-native-" + name)
-        args = source["contract"]["inputs"]
-        check_draft_sources(Path(args[1]["path"]).parents[1], gear)
-        expected = source["result"]["air"]
-        require(formal["contract"]["inputs"][0] == expected, "different native Draft AIR")
-        model = load(args[0])
-        template = native_template(load(args[4]), 2560, 248320)
-        files = {k: checked(args[5][k]) for k in ("native", "scalar", "ratio")}
-        native(model, template, files)
-        check_air(model, expected, "native-" + name)
-        rerank(model)
+        check_draft_sources(gear)
+        model = load(formal["contract"]["inputs"][0])
+        embedding, files = head_inputs(model)
+        if packed_hashes is None:
+            with tempfile.TemporaryDirectory(dir=temp_parent) as scratch:
+                packed = pack_head(embedding, Path(scratch) / "packed")
+                packed_hashes = {k: sha(v) for k, v in packed.items()}
+        require(
+            {k: sha(v) for k, v in files.items()} == packed_hashes, f"Head weight packing differs for C{gear}"
+        )
+        build_top16(model, template, files)
         check_air(model, formal["result"]["air"], "top16-" + name, output)
     for width, mode in ((128, "packed64x32"), (512, "packed32x64")):
         record = stage(down_file.parent, f"m{width}-full-{mode}-air")

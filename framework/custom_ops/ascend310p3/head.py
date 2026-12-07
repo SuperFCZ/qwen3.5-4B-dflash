@@ -46,34 +46,20 @@ def pack_head(weight, folder):
     }
 
 
-def original(m):
-    (g,) = m.graph
-    table = {n.name: n for n in g.op}
-    found = []
-    for n in g.op:
-        if n.type not in ("MatMul", "MatMulV2") or len(n.input) < 2:
-            continue
-        w = table[node_name(n.input[1])]
-        if w.type == "FileConstant" and len(w.attr["shape"].list.i) == 2 and n.attr["transpose_x2"].b:
-            found.append((n, w))
-    require(len(found) == 1, "expected one FP16 vocabulary MatMul directly bound to its FileConstant")
-    mm, w = found[0]
-    vocab, k = map(int, w.attr["shape"].list.i)
-    rows, hidden_k = shape(mm.input_desc[0])
+def head_inputs(model):
+    """Return the tied embedding and packed constants from the W8A8 body used for this build."""
+    table = {v.name: v for v in model.graph[0].op}
+    embed = table["target_embedding"]
     require(
-        hidden_k == k
-        and shape(mm.output_desc[0]) == [rows, vocab]
-        and mm.input_desc[0].dtype == 2
-        and mm.output_desc[0].dtype == 2
-        and w.attr["dtype"].dt == 1
-        and not mm.attr["transpose_x1"].b
-        and not any(mm.input[2:]),
-        "unsupported FP16 Head matrix contract",
+        list(embed.attr["shape"].list.i) == [248320, 2560] and embed.attr["dtype"].dt == 1,
+        "unexpected tied embedding",
     )
-    path = file_path(w)
-    offset = w.attr["offset"].i if "offset" in w.attr else 0
-    require(not offset and path.stat().st_size == vocab * k * 2, "incomplete frozen Head table")
-    return mm, w, rows, k, vocab
+    weights = {
+        "native": file_path(table["draft_head_quant_native_int8"]),
+        "scalar": file_path(table["draft_head_quant_native_scale"]),
+        "ratio": file_path(table["draft_head_quant_column_ratio"]),
+    }
+    return file_path(embed), weights
 
 
 def native_template(model, k, n):
@@ -98,7 +84,10 @@ def native_template(model, k, n):
     return dq, mm
 
 
-class Head:
+class Top16Head:
+    count = 16
+    tile = 128
+
     def __init__(self, cls, root, rows, k, n):
         self.cls, self.rows, self.k, self.n = cls, rows, k, n
         self.outputs = {root: (2, [rows, k])}
@@ -193,11 +182,6 @@ class Head:
         value = self.add("column_scale", "Mul", [("x1", matrix), ("x2", ratio)], [("y", 2, [m, n])])
         return self.slice("valid_logits", value, [r, n])
 
-
-class Rerank(Head):
-    count = 16
-    tile = 128
-
     def literal(self, name, array):
         a = np.asarray(array, dtype="<f2")
         edge = self.add("rr_" + name, "Const", [], [("y", 2, list(a.shape))])
@@ -278,8 +262,8 @@ class Rerank(Head):
         key = self.where(name + "_key", high, self.literal(name + "_high_order", width - pos), lower, 2, dims)
         return self.top(name + "_indices", key)[1]
 
-    def shortlist(self, logits, tile=None):
-        tile = self.tile if tile is None else tile
+    def shortlist(self, logits):
+        tile = self.tile
         r, n = self.rows, self.n
         require(n % tile == 0, "incomplete vocabulary tile")
         groups = n // tile
@@ -330,36 +314,8 @@ class Rerank(Head):
         return self.reshape("rr_winner", self.reduce_last("lowest_id", "ReduceMin", finalists), [1, r])
 
 
-def native(model, template, files):
-    """Replace the FP16 full-vocabulary projection; keep the original mask and ten KV outputs."""
-    (g,) = model.graph
-    mm, w, r, k, n = original(model)
-    require(
-        (r, k, n) == (15, 2560, 248320) and sha(file_path(w)) == LOCK["embedding_sha256"],
-        "different frozen Draft Head",
-    )
-    b = Head(type(mm), mm.input[0], r, k, n)
-    last = b.logits(files, template)
-    # Keep the original consuming reshape, ArgMax, INT64 cast, proposal-count mask and all KV edges.
-    b.nodes[-1].name = mm.name
-    require(
-        last.endswith(":0") and not {x.name for x in b.nodes[:-1]} & {v.name for v in g.op},
-        "Head node name collision",
-    )
-    others = [v for v in g.op if v.name not in (mm.name, w.name)]
-    keep_table = any(node_name(e) == w.name for v in others for e in v.input if e) or w.name + ":0" in g.input
-    # In-place substitution avoids duplicating the unchanged five-layer graph in memory.
-    idx = next(i for i, v in enumerate(g.op) if v.name == mm.name)
-    del g.op[idx]
-    for j, v in enumerate(b.nodes):
-        g.op.insert(idx + j, v)
-    if not keep_table:
-        del g.op[next(i for i, v in enumerate(g.op) if v.name == w.name)]
-    for i, v in enumerate(g.op):
-        v.id = i
-
-
-def rerank(model):
+def build_top16(model, template, files):
+    """Recreate the native INT8 projection and rescore 16 candidates per row with the tied embedding."""
     g = model.graph[0]
     table = {v.name: v for v in g.op}
     (arg,) = (
@@ -382,16 +338,22 @@ def rerank(model):
         and arg.output_desc[0].dtype == 7,
         "different native W8A8 Head output",
     )
-    b = Rerank(type(arg), hidden, r, k, n)
+    b = Top16Head(type(arg), hidden, r, k, n)
+    b.logits(files, template)
+    b.nodes[-1].name = node_name(logits)
+    first = next(i for i, v in enumerate(g.op) if v.name == b.nodes[0].name)
+    original_nodes = g.op[first : first + len(b.nodes)]
+    require(
+        [v.name for v in original_nodes] == [v.name for v in b.nodes],
+        "unexpected W8A8 projection in Draft body",
+    )
+    for original, v in zip(original_nodes, b.nodes, strict=True):
+        v.id = original.id
+        original.CopyFrom(v)
+    b.nodes.clear()
     b.outputs[logits] = (2, [r, n])
     embed = table["target_embedding"]
-    path = file_path(embed)
-    require(
-        list(embed.attr["shape"].list.i) == [n, k]
-        and embed.attr["dtype"].dt == 1
-        and sha(path) == LOCK["embedding_sha256"],
-        "the bound FP16 embedding differs from the original Head table",
-    )
+    require(sha(file_path(embed)) == LOCK["embedding_sha256"], "different tied embedding")
     weight = embed.name + ":0"
     b.outputs[weight] = (2, [n, k])
     ids = b.shortlist(logits)
