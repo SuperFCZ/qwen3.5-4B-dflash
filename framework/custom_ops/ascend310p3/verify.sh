@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eo pipefail
-if [[ $# -lt 1 || $# -gt 2 || "$1" == --help || "$1" == -h ]]; then
-    echo 'Usage: bash verify.sh /absolute/path/to/runs/draft-head-down-RUN [--rebuild]'
+if [[ $# -lt 1 || "$1" == --help || "$1" == -h ]]; then
+    echo 'Usage: bash verify.sh /absolute/path/to/runs/draft-head-down-RUN [--rebuild] [--reuse-packages PRIOR_RUN]'
     [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]] && exit 0
     exit 2
 fi

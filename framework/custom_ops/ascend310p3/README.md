@@ -26,6 +26,8 @@ bash framework/custom_ops/ascend310p3/verify.sh "$archive" --rebuild
 
 重建模式还使用 msopgen 和 ATC 编译本分支的 C16、C64 和 Target 私有算子包，再编译 Top‑16 的两个 Draft OM 和优化 Down 的两个 Prefill OM。它为新 OM 建独立 plan，重绑编译器产出的外置权重。其余五张 OM 取自固定资产。所有构建、模型和日志写入新建的 `runs/best310p3-*`；每次调用由设备 0 实验锁串行化。
 
+重试可使用 `--reuse-packages /path/to/runs/best310p3-PRIOR`。脚本会核对之前的包源码、SDK 和设备二进制指纹，复用符合条件的包，在本次目录重新编译 OM。每档 Draft 的 ATC 调度记录保存在 `platform.jsonl` 和 `schedule.jsonl`。
+
 两种模式都要通过 60/60 条生成序列、停止原因和完整提议/Verify 轨迹比对，以及 897-token 前缀的状态指纹。终端输出各组吞吐、请求 P95、平均 Prefill 和就绪 HBM，成功时打印 `VERIFIED_310P3 REPORT`。原组合实测为 62.389 tok/s、P95 3770.53 ms、就绪 HBM 15235.29 MiB。吞吐随设备状态波动；性能数值独立于正确性判定。
 
 ## 源码

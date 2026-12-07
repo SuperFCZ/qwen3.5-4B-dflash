@@ -36,6 +36,32 @@ def pinned_plan(ref, label):
     return plan
 
 
+def shared_pool(plan, log):
+    names, payloads = {}, {}
+    role = None
+    for line in plan.read_text().splitlines():
+        f = shlex.split(line)
+        if f[:1] == ["graph"]:
+            role = f[1]
+        elif f[:1] == ["W"]:
+            names[role] = names.get(role, 0) + 1
+            require(payloads.setdefault(f[3], int(f[4])) == int(f[4]), "inconsistent weight extent")
+    rows = re.findall(
+        r"prefill-weights graph=(\S+) names=(\d+) new_bytes=(\d+) pool_bytes=(\d+)"
+        r" allocated_bytes=\d+ unique_payloads=(\d+)",
+        log,
+    )
+    size = sum(payloads.values())
+    require(
+        len(rows) == len(names) == 4
+        and {r[0]: int(r[1]) for r in rows} == names
+        and sum(int(r[2]) for r in rows) == size == max(int(r[3]) for r in rows)
+        and max(int(r[4]) for r in rows) == len(payloads),
+        "shared Prefill uploads differ from the plan",
+    )
+    return size
+
+
 def summarize(index_path, label, digest, log):
     index = read(index_path)
     require(
@@ -109,7 +135,7 @@ def summarize(index_path, label, digest, log):
     return records, summary
 
 
-def verify(archive, out, state, rebuild_models):
+def verify(archive, out, state, rebuild_models, reuse=None):
     trial, env = bindings(archive)
     plans = {k: pinned_plan(trial["plans"][k], k) for k in ("fp16", "combined")}
     cmd = read(checked(trial["captures"]["combined"]["command"]))
@@ -124,7 +150,7 @@ def verify(archive, out, state, rebuild_models):
     if rebuild_models:
         from rebuild import rebuild
 
-        plans["combined"] = rebuild(trial, plans["combined"], air, out, env)
+        plans["combined"] = rebuild(trial, plans["combined"], air, out, env, reuse)
     build = out / "build"
     subprocess.run(
         [
@@ -193,6 +219,7 @@ def verify(archive, out, state, rebuild_models):
         records, state[label] = summarize(idx, label, digest, log)
         state[label]["plan"] = str(plan)
         state[label]["plan_sha256"] = digest
+        state[label]["shared_prefill_bytes"] = shared_pool(plan, log.read_text())
         if reference is None:
             reference = records
         differences = [
@@ -207,7 +234,8 @@ def verify(archive, out, state, rebuild_models):
             f"{label} differs from frozen FP16 reference; first differing fresh measurements {differences[:3]}",
         )
         print(
-            f"CHECK {label} tokens/stops 60/60, full traces 60/60, prefix 897 PASS, ready HBM {state[label]['ready_hbm_mib']:.2f} MiB"
+            f"CHECK {label} tokens/stops 60/60, full traces 60/60, prefix 897 PASS, "
+            f"shared weights {state[label]['shared_prefill_bytes']} bytes, ready HBM {state[label]['ready_hbm_mib']:.2f} MiB"
         )
 
 
@@ -215,10 +243,16 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("archive", type=Path)
     ap.add_argument("--rebuild", action="store_true", help="build the selected packages and four final OMs")
+    ap.add_argument(
+        "--reuse-packages", type=Path, metavar="PRIOR_RUN", help="rebuild OMs using verified prior packages"
+    )
     args = ap.parse_args()
     archive = args.archive.resolve(strict=True)
     out = Path(tempfile.mkdtemp(prefix="best310p3-", dir=archive.parent))
-    state = dict(status="FAILED", reference_plan_sha256=LOCK["plan_sha256"], rebuilt=args.rebuild)
+    reuse = args.reuse_packages.resolve(strict=True) if args.reuse_packages else None
+    state = dict(
+        status="FAILED", reference_plan_sha256=LOCK["plan_sha256"], rebuilt=bool(args.rebuild or reuse)
+    )
     print("RUN", out, flush=True)
     try:
         with (archive.parent / ".draft-head-full-device0.lock").open("a+") as lock:
@@ -238,7 +272,7 @@ if __name__ == "__main__":
                 )
                 (out / "cache").mkdir()
                 (out / "cann-log").mkdir()
-                verify(archive, out, state, args.rebuild)
+                verify(archive, out, state, state["rebuilt"], reuse)
         state["status"] = "VERIFIED_310P3"
     except Exception as exc:
         state["error"] = str(exc)

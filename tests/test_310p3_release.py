@@ -11,8 +11,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "framework/custom_ops/ascend310p3"))
 from assets import LOCK
 from operators import draft_modules, install_sources
-from rebuild import compiled_weights, externalize
-from verify import canonical, summarize
+from rebuild import compiled_weights, draft_tiling_env, externalize, reusable_package
+from verify import canonical, shared_pool, summarize
 
 
 def test_joint_project_has_six_complete_units_per_gear(tmp_path):
@@ -29,6 +29,31 @@ def test_joint_project_has_six_complete_units_per_gear(tmp_path):
     assert (tmp_path / "16/op_kernel/d_flash_kv_panel.cpp").read_bytes() != (
         tmp_path / "64/op_kernel/d_flash_kv_panel.cpp"
     ).read_bytes()
+
+
+def test_four_gears_charge_shared_bytes_once(tmp_path):
+    plan = tmp_path / "model.plan"
+    roles = ["target_prefill", "target_prefill128", "target_prefill256", "target_prefill512"]
+    plan.write_text("".join(f'graph {g} model om\nW "table" "file" hash 100\nend\n' for g in roles))
+    rows = [
+        f"prefill-weights graph={g} names=1 new_bytes={100 if i == 0 else 0} "
+        "pool_bytes=100 allocated_bytes=512 unique_payloads=1"
+        for i, g in enumerate(roles)
+    ]
+    assert shared_pool(plan, "\n".join(rows)) == 100
+    with pytest.raises(ValueError, match="shared Prefill uploads"):
+        shared_pool(plan, "\n".join(rows).replace("new_bytes=0", "new_bytes=100", 1))
+
+
+def test_draft_tiling_can_append_and_stale_packages_are_rebuilt(tmp_path):
+    env = draft_tiling_env(tmp_path)
+    assert env["DFLASH_PLATFORM_DIAG_ROUTE"] == "ATC"
+    for key in ("DFLASH_PLATFORM_DIAG_PATH", "DFLASH_SCHEDULER_EVIDENCE_PATH"):
+        log = Path(env[key])
+        assert log.is_file() and not log.is_symlink() and not log.read_bytes()
+        with log.open("a") as f:
+            f.write("{}\n")
+    assert reusable_package(tmp_path / "missing", "16", tmp_path, tmp_path) is None
 
 
 def test_external_names_share_data_and_keep_distinct_same_basename(tmp_path):
