@@ -1,36 +1,5 @@
-# Target GDR prefix commitment on Ascend310P3
+# Target 的 GDR 状态接口
 
-The deployed Chunk Verify first evaluates the proposal block. After Target acceptance is known,
-each of 24 GDN layers starts from its FP32 round-start state and commits `accepted_count + 1`
-rows. The compiler-visible state is always `[1,32,128,128]`. Query contributes to attention
-output. The second pass publishes only its final recurrent state.
+当前组合方案使用带 `effective_length` 的 Chunk Gated Delta Rule。Prefill 按有效输入行数更新状态；Verify 从本轮起始的 FP32 递归状态出发，按 `accepted_count + 1` 行提交下一轮使用的状态。
 
-Run on the receiver with the four-column convolution Verify baseline.
-
-```bash
-bash framework/custom_ops/target_gdr_prefix/run.sh --from-run target-conv-window-qyWq56
-bash framework/custom_ops/target_gdr_prefix/state_only.sh --from-probe target-gdr-prefix-RUN
-```
-
-The first command profiles both native passes and freezes all 16 accepted-prefix lengths
-from the first layer's genuine operands. It also checks the native token-recurrent route
-against Chunk. The second command builds a private `TargetGdrPrefixState` from the locally
-installed, fingerprinted Chunk arithmetic. The original installation stays read-only.
-The new GE operator consumes key, value, gate, beta, the initial state and the device length.
-It emits one FP32 state. The first-pass attention and its discard-state buffer remain live.
-
-The clone checks the fixed shape and private workspace handoff. The terminal variant disables
-the two final readout products. The readout variant additionally disables the query/key readout
-product and its exclusive preparation where the event contract allows. The short-mask variant
-evaluates exponential mask rows only for the live prefix and the final decay row used in the
-state update. Source generation keeps
-the native MatMul input loads, incoming event waits and state products. Its patch manifest records
-which helpers were retained. Generated receiver source, binaries, profiles and tensors stay in
-the new run directory on the server.
-
-Only variants matching all 524,288 FP32 elements at each length on real and independent stress
-inputs enter timing. Selection uses the archived frequency of each length from 1 to 4 and
-three paired Execute+Sync rounds. The full receiver profiles representative lengths, checks
-all outputs and mutated reference buffers, then runs only the candidate on the original 20
-prompts. The historical archive supplies the comparison for latency, throughput, token IDs,
-stopping and complete speculative round traces.
+完整模型的构建与设备验收见[310P3 构建说明](https://github.com/SuperFCZ/qwen3.5-4B-dflash/blob/2e8ea18bb5d29c173a34068ce4c4379e3f72cfa6/framework/custom_ops/ascend310p3/README.md)。前端与 OPP 的接口检查见 [GDR 接口说明](../draft_ac/GDR_INTERFACE.md)。

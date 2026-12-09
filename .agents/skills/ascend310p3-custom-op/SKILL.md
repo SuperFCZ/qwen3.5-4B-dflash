@@ -119,6 +119,15 @@ python3 -B -m unittest discover -s framework/custom_ops/draft_gate_bandwidth/tes
 
 用 `bash framework/custom_ops/draft_gate_next_n/run.sh --help` 查看编译、计时和续跑选项。复现实验前核对该脚本所需的真实输入和对照资产，已清理的历史 run ID 不能当作新机器的输入。
 
+### 已试过的排程：先查哪一组对照输掉了
+
+| 症状与方案 | 当时怎样判定 | 下次怎样复查 |
+|---|---|---|
+| K256 路线为提前反量化增加第二个 W16 缓冲 | 相同双缓冲布局下，Gate 中位数从 2.114 降到 2.064 ms，但 P95 从 2.133 升到 2.684 ms。另做净收益对照，单缓冲 2.005 ms，双缓冲提前准备 2.065 ms，最终 NO_GO | 同时做“同资源、只换排程”和“当前胜者对完整候选”两组配对。记录新增 UB 与 SDK scratch。完整 K2560 路线后来成功使用双缓冲，换分块后应重新验证 |
+| 完整 K2560 路线把下一 N64 的 DMA 再提前 | Early DMA 对旧控制版有收益，但与 Next-N 直接配对时，P50 为 0.426725 对 0.414475 ms，P95 为 0.442070 对 0.421600 ms。采用 Next-N | 保留同一 AIR、权重和 Cube tiling。检查事件依赖、B1 生命周期和设备任务跨度；仅凭源码中的搬运提前，无法确定实际关键路径 |
+
+第一例是尾延迟与净收益未达标，第二例是有效候选输给了更好的候选。复用结果时带上 K 分块、控制版本和测量范围。[K256 双缓冲配对记录](../../../framework/custom_ops/draft_gate_w16_narrow_fence/fence-comparison.md) · [跨 N64 的直接配对](../../../framework/custom_ops/draft_gate_next_n/README.md)
+
 ## 6. 接回完整模型，再决定采用范围
 
 1. **检查实际编译产物。** 在 C16/C64 两张 Draft 图中确认五层 Gate/Up 都绑定到候选，检查 ATC 使用的 OPP、tiling 和编译日志。只改第 0 层适合定位问题，发布结果应说明全部替换位置。
